@@ -4,9 +4,12 @@ Every eligible entry is owned by exactly one rank of the *count group* (the
 model group of the paper; for FSDP full sharding this is the whole world).
 Each rank keeps, for its own entries only, the reference ``b``, the residual
 ``d``, the keep mask and the running sums ``u`` and ``v`` of the per-batch
-attributions. A scoring batch is one global step: under (sharded) data
-parallelism the ordinary gradient synchronization already averages the
-replicas, so the attributions of a step need no further communication.
+attributions. A scoring batch is one step of the model group, whose gradient
+synchronization (FSDP reduce-scatter) averages its micro-batches. With several
+replicas of the model group (HSDP built as FSDP within a node plus a replicate
+group, ``Comm.replica_group``), each replica scores its own batches without
+replica averaging and ``u``, ``v`` are summed over replicas once per round, so
+a round with B steps on R replicas has B*R per-batch attributions.
 
 Selection never gathers scores. The global threshold of each round is found
 by bisection over the bit pattern of the float32 scores, with one all-reduce
@@ -83,8 +86,24 @@ class Shard:
 class Comm:
     count_group: Optional[object] = None   # process group partitioning the entries; None = world
     local_only: bool = False               # every rank holds every entry (single device or DDP)
+    replica_group: Optional[object] = None  # ranks holding the same shard in other replicas (HSDP)
     calls: int = 0
     seconds: float = 0.0
+    replica_calls: int = 0
+
+    def replica_sum(self, ts: Sequence[torch.Tensor]) -> int:
+        """Sum tensors over replicas in place (one flat all-reduce); returns the replica count."""
+        if self.replica_group is None:
+            return 1
+        flat = torch.cat([x.flatten() for x in ts])
+        dist.all_reduce(flat, group=self.replica_group)
+        self.replica_calls += 1
+        o = 0
+        for x in ts:
+            x.copy_(flat[o:o + x.numel()].view_as(x))
+            o += x.numel()
+        del flat
+        return dist.get_world_size(self.replica_group)
 
     def sum_int(self, x: int, device) -> int:
         if self.local_only or not dist.is_initialized():
@@ -157,6 +176,21 @@ class DACPSelector:
             w = s.b.float() + kd if perturb == 0.0 else s.b.float() + (1.0 + perturb) * kd
             local(s.param).copy_(w.to(local(s.param).dtype))
 
+    @torch.no_grad()
+    def refresh(self) -> None:
+        """Take the current weights as the new checkpoint: d = theta - b, nothing deleted."""
+        for s in self.shards:
+            s.d.copy_(local(s.param).detach().float() - s.b.float())
+            s.keep.fill_(True)
+
+    @torch.no_grad()
+    def rebase(self) -> None:
+        """Previous-checkpoint reference: the restored checkpoint becomes the next reference."""
+        for s in self.shards:
+            s.b.copy_((s.b.float() + s.d * s.keep).to(s.b.dtype))
+            s.d.zero_()
+            s.keep.fill_(True)
+
     def deleted(self) -> int:
         return self.comm.sum_int(sum(int((~s.keep).sum()) for s in self.shards), self.device)
 
@@ -202,7 +236,11 @@ class DACPSelector:
             del grads, cs
             n += 1
         self.model.zero_grad(set_to_none=True)
-        return n
+        # per-batch attributions of every replica enter u, v: two weight-sized all-reduces
+        with torch.no_grad():
+            r = self.comm.replica_sum([s.u for s in self.shards])
+            self.comm.replica_sum([s.v for s in self.shards])
+        return n * r
 
     @torch.no_grad()
     def scores(self, n_batches: int, kappa: float) -> list[torch.Tensor]:

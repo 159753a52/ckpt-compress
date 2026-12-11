@@ -43,22 +43,29 @@ def main():
     tok = AutoTokenizer.from_pretrained(args.tokenizer)
     eos = tok.eos_token_id
     limit = int(args.tokens)
-    buf, n = [], 0
+    n = 0
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+
+    def chunks(it, size=1024):
+        block = []
+        for x in it:
+            block.append(x)
+            if len(block) == size:
+                yield block
+                block = []
+        if block:
+            yield block
+
     with open(args.out, "wb") as f:
-        for t in texts(args):
-            ids = tok(t, add_special_tokens=False)["input_ids"] + [eos]
-            buf.extend(ids)
-            if len(buf) >= 1 << 20:
-                np.asarray(buf, dtype=np.uint32).tofile(f)
-                n += len(buf)
-                buf = []
-                print(f"{n:,} tokens", flush=True)
-                if n >= limit:
-                    break
-        if buf and n < limit:
-            np.asarray(buf, dtype=np.uint32).tofile(f)
-            n += len(buf)
+        for block in chunks(texts(args)):  # batched: the fast tokenizer encodes a block in parallel
+            ids = tok(block, add_special_tokens=False)["input_ids"]
+            arr = np.fromiter((i for doc in ids for i in (*doc, eos)), dtype=np.uint32)
+            arr = arr[:max(0, limit - n)]
+            arr.tofile(f)
+            n += len(arr)
+            print(f"{n:,} tokens", flush=True)
+            if n >= limit:
+                break
     print("wrote", n, "tokens to", args.out)
 
 

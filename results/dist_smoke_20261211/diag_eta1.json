@@ -1,0 +1,152 @@
+{
+ "args": {
+  "model": "/lihongliang/fangzl/dacp-assets/data/models/pythia-410m",
+  "checkpoint": "ckpt/pythia410m_alpaca_200",
+  "tokens": "data/alpaca_pythia.bin",
+  "seq_len": 512,
+  "micro_batch": 4,
+  "train_steps": 0,
+  "resume_steps": 0,
+  "lr": 1e-05,
+  "warmup": 50,
+  "log_every": 50,
+  "rates": "0.84",
+  "methods": "dacp-h",
+  "rounds": 8,
+  "batches": 8,
+  "shared_batches": false,
+  "kappa": 2.0,
+  "eta": 1.0,
+  "eval_batches": 32,
+  "shard": "full",
+  "model_group": 0,
+  "param_dtype": "bf16",
+  "ref_dtype": "bf16",
+  "act_ckpt": false,
+  "drop_optimizer": false,
+  "deterministic": false,
+  "failures": "",
+  "reference": "pretrained",
+  "eval_every": 500,
+  "write_dir": null,
+  "save_theta": null,
+  "save_masks": null,
+  "out": "results/diag_eta1.json"
+ },
+ "world": 1,
+ "gpu": "NVIDIA A30",
+ "torch": "2.7.0+cu126",
+ "build_seconds": 9.80863505601883,
+ "loss_theta": 2.0146837793290615,
+ "selector_init_seconds": 0.27391450107097626,
+ "eligible_entries": 301989888,
+ "dacp_state_bytes_per_rank": 4529848320.0,
+ "results": [
+  {
+   "method": "dacp-h",
+   "rate": 0.84,
+   "selection_seconds": 25.117290183901787,
+   "heldout_loss": 2.0444325134158134,
+   "collectives": 507,
+   "collective_seconds_rank0": 0.04390151798725128,
+   "peak_memory_bytes": 11782723584.0,
+   "fingerprint": {
+    "deleted": 253671505,
+    "key_sum": 1801208506,
+    "key_sq_sum": 488529163
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 61826169,
+     "scoring_seconds": 2.5573879033327103,
+     "selection_seconds": 0.7055945694446564,
+     "restore_seconds": 0.017531484365463257,
+     "bisection_steps": 31,
+     "tie_steps": 47,
+     "collectives": 81,
+     "predicted_change": 0.00015330816658831736
+    },
+    {
+     "round": 2,
+     "target_deleted": 110994712,
+     "scoring_seconds": 2.4582544416189194,
+     "selection_seconds": 0.6858038753271103,
+     "restore_seconds": 0.017901748418807983,
+     "bisection_steps": 31,
+     "tie_steps": 47,
+     "collectives": 81,
+     "predicted_change": 0.000545694138708086
+    },
+    {
+     "round": 3,
+     "target_deleted": 150097015,
+     "scoring_seconds": 2.5155186653137207,
+     "selection_seconds": 0.5325185209512711,
+     "restore_seconds": 0.017532944679260254,
+     "bisection_steps": 31,
+     "tie_steps": 0,
+     "collectives": 34,
+     "predicted_change": 0.0017877443552265504
+    },
+    {
+     "round": 4,
+     "target_deleted": 181193932,
+     "scoring_seconds": 2.5570905655622482,
+     "selection_seconds": 0.6855719238519669,
+     "restore_seconds": 0.017534688115119934,
+     "bisection_steps": 31,
+     "tie_steps": 47,
+     "collectives": 81,
+     "predicted_change": 0.0025425953978128746
+    },
+    {
+     "round": 5,
+     "target_deleted": 205924400,
+     "scoring_seconds": 2.4583608210086823,
+     "selection_seconds": 0.6859207600355148,
+     "restore_seconds": 0.017543643712997437,
+     "bisection_steps": 31,
+     "tie_steps": 47,
+     "collectives": 81,
+     "predicted_change": 0.004125545933675312
+    },
+    {
+     "round": 6,
+     "target_deleted": 225591817,
+     "scoring_seconds": 2.472977414727211,
+     "selection_seconds": 0.5321477204561234,
+     "restore_seconds": 0.017532601952552795,
+     "bisection_steps": 31,
+     "tie_steps": 0,
+     "collectives": 34,
+     "predicted_change": 0.0042011519185507495
+    },
+    {
+     "round": 7,
+     "target_deleted": 241232739,
+     "scoring_seconds": 2.443558633327484,
+     "selection_seconds": 0.5296240299940109,
+     "restore_seconds": 0.017527073621749878,
+     "bisection_steps": 31,
+     "tie_steps": 0,
+     "collectives": 34,
+     "predicted_change": 0.005406469283570914
+    },
+    {
+     "round": 8,
+     "target_deleted": 253671505,
+     "scoring_seconds": 2.453940823674202,
+     "selection_seconds": 0.6738079935312271,
+     "restore_seconds": 0.017524316906929016,
+     "bisection_steps": 31,
+     "tie_steps": 46,
+     "collectives": 80,
+     "predicted_change": 0.0070371950560002006
+    }
+   ],
+   "damage_millinats": 29.748734086751938
+  }
+ ],
+ "total_seconds": 39.6485558450222
+}

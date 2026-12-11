@@ -1,8 +1,10 @@
 """Sharded DACP selection equals single-device selection (Proposition 3 of the paper).
 
-Runs on CPU with the gloo backend: one serial run, then FSDP2 runs with 2 and 4
-ranks on the same global batches, in float64. The deleted sets must agree
-exactly (same count and key digests), for DACP-G and DACP-H.
+Runs on CPU with the gloo backend in float64: FSDP2 with 2 and 4 ranks (one
+model group), and HSDP with 2 replicas of a 2-rank model group, where each
+replica scores its own batches and u, v are summed over replicas. The serial
+run sees the same per-batch attributions. The deleted sets must agree exactly
+(same count and key digests), for DACP-G and DACP-H.
 
     python tests/test_dacp_dist.py            # standalone
     pytest tests/test_dacp_dist.py            # via pytest
@@ -78,23 +80,32 @@ def loss_fn(model):
     return f
 
 
-def serial(variant, world):
+def serial(variant, world, replicas=1):
+    """Single-device selection; with replicas, each replica's model-group batch is one scoring batch."""
     model, ref = build()
     sel = DACPSelector(model, ref, Comm(local_only=True))
-    sel.run(loss_fn(model), global_batches(world), RATE, KAPPA, variant)
+    rows = world // replicas * MB
+    batches = [[x[r * rows:(r + 1) * rows] for x in rnd for r in range(replicas)] for rnd in global_batches(world)]
+    sel.run(loss_fn(model), batches, RATE, KAPPA, variant)
     return sel.fingerprint()
 
 
-def worker(rank, world, init_file, variant, out):
+def worker(rank, world, init_file, variant, out, replicas=1):
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world)
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import fully_shard
-    mesh = init_device_mesh("cpu", (world,))
     model, ref = build()
+    if replicas == 1:
+        mesh = init_device_mesh("cpu", (world,))
+        comm = Comm()
+    else:  # HSDP: FSDP within the model group, no automatic gradient sync across replicas
+        mesh2 = init_device_mesh("cpu", (replicas, world // replicas), mesh_dim_names=("replicate", "shard"))
+        mesh = mesh2["shard"]
+        comm = Comm(count_group=mesh.get_group(), replica_group=mesh2["replicate"].get_group())
     for blk in model.layers:
         fully_shard(blk, mesh=mesh)
     fully_shard(model, mesh=mesh)
-    sel = DACPSelector(model, ref, Comm())
+    sel = DACPSelector(model, ref, comm)
     batches = [[x[rank * MB:(rank + 1) * MB] for x in rnd] for rnd in global_batches(world)]
     stats = sel.run(loss_fn(model), batches, RATE, KAPPA, variant)
     fp = sel.fingerprint()
@@ -103,12 +114,12 @@ def worker(rank, world, init_file, variant, out):
     dist.destroy_process_group()
 
 
-def sharded(variant, world):
+def sharded(variant, world, replicas=1):
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     with tempfile.TemporaryDirectory() as tmp:
         init = os.path.join(tmp, "init").replace("\\", "/")
-        procs = [ctx.Process(target=worker, args=(r, world, init, variant, q)) for r in range(world)]
+        procs = [ctx.Process(target=worker, args=(r, world, init, variant, q, replicas)) for r in range(world)]
         for p in procs:
             p.start()
         res = q.get(timeout=600)
@@ -118,11 +129,12 @@ def sharded(variant, world):
 
 
 def check(variant):
-    for world in (2, 4):
-        ref = serial(variant, world)
-        got, calls = sharded(variant, world)
-        print(variant, world, ref == got, got, "(collectives, tie steps) per round:", calls, flush=True)
-        assert ref == got, (variant, world, ref, got)
+    for world, replicas in ((2, 1), (4, 1), (4, 2)):
+        ref = serial(variant, world, replicas)
+        got, calls = sharded(variant, world, replicas)
+        print(variant, f"{world} ranks, {replicas} replica(s)", ref == got, got,
+              "(collectives, tie steps) per round:", calls, flush=True)
+        assert ref == got, (variant, world, replicas, ref, got)
 
 
 def test_dacp_g():

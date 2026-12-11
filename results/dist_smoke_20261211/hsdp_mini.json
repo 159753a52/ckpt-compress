@@ -1,0 +1,227 @@
+{
+ "args": {
+  "model": "/lihongliang/fangzl/dacp-assets/data/models/pythia-410m",
+  "checkpoint": null,
+  "tokens": "data/alpaca_pythia.bin",
+  "seq_len": 256,
+  "micro_batch": 2,
+  "train_steps": 30,
+  "resume_steps": 0,
+  "lr": 1e-05,
+  "warmup": 5,
+  "log_every": 10,
+  "rates": "0.9",
+  "methods": "none,dacp-h,dacp-g",
+  "rounds": 1,
+  "batches": 4,
+  "shared_batches": false,
+  "kappa": 3.0,
+  "eta": 0.1,
+  "eval_batches": 8,
+  "shard": "hybrid",
+  "model_group": 1,
+  "param_dtype": "bf16-autocast",
+  "score_dtype": "auto",
+  "score_attn": "math",
+  "ref_dtype": "bf16",
+  "act_ckpt": true,
+  "drop_optimizer": false,
+  "deterministic": true,
+  "failures": "15",
+  "reference": "previous",
+  "eval_every": 15,
+  "write_dir": null,
+  "save_theta": null,
+  "save_masks": null,
+  "out": "results/hsdp_mini.json"
+ },
+ "world": 2,
+ "gpu": "NVIDIA A30",
+ "torch": "2.7.0+cu126",
+ "build_seconds": 8.526886388659477,
+ "trajectories": [
+  {
+   "method": "none",
+   "rate": 0.9,
+   "reference": "previous",
+   "eval": [
+    [
+     0,
+     2.6509385257959366
+    ],
+    [
+     15,
+     2.4093295484781265
+    ],
+    [
+     30,
+     2.3521931767463684
+    ]
+   ],
+   "restorations": [],
+   "train": {
+    "steps": 30,
+    "seconds": 14.98184072971344,
+    "tokens_per_second": 2050.482350881832,
+    "seconds_per_step": 0.499394690990448,
+    "train_loss": [
+     [
+      10,
+      2.3072924613952637
+     ],
+     [
+      20,
+      2.0419182777404785
+     ],
+     [
+      30,
+      2.1862893104553223
+     ]
+    ]
+   }
+  },
+  {
+   "method": "dacp-h",
+   "rate": 0.9,
+   "reference": "previous",
+   "eval": [
+    [
+     0,
+     2.6509385257959366
+    ],
+    [
+     15,
+     2.448390319943428
+    ],
+    [
+     30,
+     2.359580673277378
+    ]
+   ],
+   "restorations": [
+    {
+     "method": "dacp-h",
+     "rate": 0.9,
+     "selection_seconds": 3.3212113976478577,
+     "heldout_loss": 2.448390319943428,
+     "collectives": 81,
+     "collective_seconds_rank0": 0.007993459701538086,
+     "peak_memory_bytes": 18098630656.0,
+     "fingerprint": {
+      "deleted": 271790899,
+      "key_sum": 1005778675,
+      "key_sq_sum": 1287079047
+     },
+     "rounds": [
+      {
+       "round": 1,
+       "target_deleted": 271790899,
+       "scoring_seconds": 2.3762237578630447,
+       "selection_seconds": 0.9172376245260239,
+       "restore_seconds": 0.013298124074935913,
+       "bisection_steps": 31,
+       "tie_steps": 46,
+       "collectives": 80,
+       "predicted_change": 0.07683860165707301
+      }
+     ],
+     "step": 15,
+     "loss_before": 2.4093295484781265,
+     "damage_millinats": 39.060771465301514
+    }
+   ],
+   "train": {
+    "steps": 30,
+    "seconds": 13.389312967658043,
+    "tokens_per_second": 2294.3671623931955,
+    "seconds_per_step": 0.4463104322552681,
+    "train_loss": [
+     [
+      10,
+      2.3072924613952637
+     ],
+     [
+      20,
+      2.094163179397583
+     ],
+     [
+      30,
+      2.201200008392334
+     ]
+    ]
+   }
+  },
+  {
+   "method": "dacp-g",
+   "rate": 0.9,
+   "reference": "previous",
+   "eval": [
+    [
+     0,
+     2.6509385257959366
+    ],
+    [
+     15,
+     2.452276587486267
+    ],
+    [
+     30,
+     2.3531387746334076
+    ]
+   ],
+   "restorations": [
+    {
+     "method": "dacp-g",
+     "rate": 0.9,
+     "selection_seconds": 2.21436470746994,
+     "heldout_loss": 2.452276587486267,
+     "collectives": 81,
+     "collective_seconds_rank0": 0.008041560649871826,
+     "peak_memory_bytes": 17054180352.0,
+     "fingerprint": {
+      "deleted": 271790899,
+      "key_sum": 1773413639,
+      "key_sq_sum": 455051662
+     },
+     "rounds": [
+      {
+       "round": 1,
+       "target_deleted": 271790899,
+       "scoring_seconds": 1.3205989748239517,
+       "selection_seconds": 0.8662055134773254,
+       "restore_seconds": 0.013248682022094727,
+       "bisection_steps": 31,
+       "tie_steps": 46,
+       "collectives": 80,
+       "predicted_change": -0.018337573028020415
+      }
+     ],
+     "step": 15,
+     "loss_before": 2.4093295484781265,
+     "damage_millinats": 42.947039008140564
+    }
+   ],
+   "train": {
+    "steps": 30,
+    "seconds": 13.401636019349098,
+    "tokens_per_second": 2292.257449437284,
+    "seconds_per_step": 0.44672120064496995,
+    "train_loss": [
+     [
+      10,
+      2.3072924613952637
+     ],
+     [
+      20,
+      2.097231149673462
+     ],
+     [
+      30,
+      2.189265251159668
+     ]
+    ]
+   }
+  }
+ ],
+ "total_seconds": 67.6705601066351
+}
