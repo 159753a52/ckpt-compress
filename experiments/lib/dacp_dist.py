@@ -1,0 +1,346 @@
+"""Progressive DACP selection on the shards that training already holds.
+
+Every eligible entry is owned by exactly one rank of the *count group* (the
+model group of the paper; for FSDP full sharding this is the whole world).
+Each rank keeps, for its own entries only, the reference ``b``, the residual
+``d``, the keep mask and the running sums ``u`` and ``v`` of the per-batch
+attributions. A scoring batch is one global step: under (sharded) data
+parallelism the ordinary gradient synchronization already averages the
+replicas, so the attributions of a step need no further communication.
+
+Selection never gathers scores. The global threshold of each round is found
+by bisection over the bit pattern of the float32 scores, with one all-reduce
+of a single int64 count per step; ties at the threshold are broken by global
+index ``(parameter order, flat index)`` with a second bisection over that key.
+The result equals the single-device selection on the same global batches.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+import time
+from typing import Callable, Iterable, Optional, Sequence
+
+import torch
+import torch.distributed as dist
+
+try:  # torch >= 2.4
+    from torch.distributed.tensor import DTensor
+    from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+except ImportError:  # pragma: no cover
+    DTensor = ()  # type: ignore
+    compute_local_shape_and_global_offset = None  # type: ignore
+
+INF_BITS = 0x7F800000  # bit pattern of +inf; finite non-negative float32 scores lie below it
+KEY_SHIFT = 40         # global key = parameter order << 40 | flat index (flat index < 2**40)
+
+
+def local(t: torch.Tensor) -> torch.Tensor:
+    return t.to_local() if isinstance(t, DTensor) else t
+
+
+def global_offset(t: torch.Tensor) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Global shape and the global offset of this rank's local block."""
+    if isinstance(t, DTensor):
+        shape, offset = compute_local_shape_and_global_offset(t.shape, t.device_mesh, t.placements)
+        assert tuple(shape) == tuple(t.to_local().shape)
+        return tuple(t.shape), tuple(offset)
+    return tuple(t.shape), (0,) * t.dim()
+
+
+def default_eligible(name: str, p: torch.Tensor) -> bool:
+    """Transformer layer weight matrices: attention and feed-forward projections."""
+    if p.dim() != 2 or not name.endswith("weight"):
+        return False
+    parts = name.split(".")
+    in_layers = any(x in ("layers", "h", "layer", "blocks") for x in parts)
+    excluded = any(x in name for x in ("embed", "wte", "wpe", "lm_head", "embed_out", "norm", "ln_"))
+    return in_layers and not excluded
+
+
+@dataclass
+class Shard:
+    name: str
+    order: int
+    param: torch.nn.Parameter
+    b: torch.Tensor
+    d: torch.Tensor
+    keep: torch.Tensor
+    gshape: tuple
+    goffset: tuple
+    u: Optional[torch.Tensor] = None
+    v: Optional[torch.Tensor] = None
+    g1: Optional[torch.Tensor] = None
+
+    def flat_index(self, local_idx: torch.Tensor) -> torch.Tensor:
+        """Global flat indices of local 2-D positions (rows, cols) given as a [n, 2] tensor."""
+        rows = local_idx[:, 0] + self.goffset[0]
+        cols = local_idx[:, 1] + self.goffset[1]
+        return rows * self.gshape[1] + cols
+
+
+@dataclass
+class Comm:
+    count_group: Optional[object] = None   # process group partitioning the entries; None = world
+    local_only: bool = False               # every rank holds every entry (single device or DDP)
+    calls: int = 0
+    seconds: float = 0.0
+
+    def sum_int(self, x: int, device) -> int:
+        if self.local_only or not dist.is_initialized():
+            return int(x)
+        t0 = time.perf_counter()
+        t = torch.tensor([x], dtype=torch.int64, device=device)
+        dist.all_reduce(t, group=self.count_group)
+        self.calls += 1
+        self.seconds += time.perf_counter() - t0
+        return int(t.item())
+
+    def sum_vec(self, xs: Sequence[int], device) -> list[int]:
+        if self.local_only or not dist.is_initialized():
+            return [int(x) for x in xs]
+        t = torch.tensor(list(xs), dtype=torch.int64, device=device)
+        dist.all_reduce(t, group=self.count_group)
+        self.calls += 1
+        return [int(x) for x in t.tolist()]
+
+
+@dataclass
+class RoundStats:
+    round: int
+    target_deleted: int
+    scoring_seconds: float = 0.0
+    selection_seconds: float = 0.0
+    restore_seconds: float = 0.0
+    bisection_steps: int = 0
+    tie_steps: int = 0
+    collectives: int = 0
+    predicted_change: float = 0.0  # sum of signed mean attributions of this round's deletions
+
+
+class DACPSelector:
+    """Holds the local shards and runs progressive rescoring with the variance penalty."""
+
+    def __init__(self, model: torch.nn.Module, reference,
+                 comm: Comm, eligible: Callable[[str, torch.Tensor], bool] = default_eligible,
+                 ref_dtype: torch.dtype = torch.float32):
+        self.model, self.comm = model, comm
+        self.shards: list[Shard] = []
+        order = 0
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if not eligible(name, p):
+                    continue
+                gshape, goff = global_offset(p)
+                lp = local(p)
+                slices = tuple(slice(o, o + s) for o, s in zip(goff, lp.shape))
+                if callable(reference):          # lazy loader: reference(name, slices) -> local block
+                    ref = reference(name, slices)
+                else:
+                    ref = reference[name]
+                    ref = local(ref) if isinstance(ref, DTensor) else ref[slices]
+                b = ref.to(lp.device, ref_dtype).clone()   # bf16 is lossless for a bf16 pretrained reference
+                d = lp.detach().float() - b.float()
+                self.shards.append(Shard(name, order, p, b, d, torch.ones_like(lp, dtype=torch.bool),
+                                         gshape, goff))
+                order += 1
+        assert self.shards, "no eligible parameters"
+        self.device = self.shards[0].d.device
+        self.n_total = self.comm.sum_int(sum(s.d.numel() for s in self.shards), self.device)
+
+    # ---------------------------------------------------------------- weights
+    @torch.no_grad()
+    def restore(self, perturb: float = 0.0) -> None:
+        """Set the model to b + keep*d (+ perturb * keep*d for the finite-difference HVP)."""
+        for s in self.shards:
+            kd = s.d * s.keep
+            w = s.b.float() + kd if perturb == 0.0 else s.b.float() + (1.0 + perturb) * kd
+            local(s.param).copy_(w.to(local(s.param).dtype))
+
+    def deleted(self) -> int:
+        return self.comm.sum_int(sum(int((~s.keep).sum()) for s in self.shards), self.device)
+
+    # ---------------------------------------------------------------- scoring
+    def _local_grads(self) -> list[torch.Tensor]:
+        out = []
+        for s in self.shards:
+            g = s.param.grad
+            if g is None:
+                out.append(torch.zeros_like(s.d))
+            else:
+                out.append(local(g).detach().float())
+        return out
+
+    def score_round(self, loss_fn: Callable[[object], torch.Tensor], batches: Iterable[object],
+                    variant: str = "G", eta: float = 0.1) -> int:
+        """Accumulate u, v over the batches at the current (partially restored) model."""
+        for s in self.shards:
+            s.u = torch.zeros_like(s.d)
+            s.v = torch.zeros_like(s.d)
+        n = 0
+        for batch in batches:
+            self.model.zero_grad(set_to_none=True)
+            loss_fn(batch).backward()
+            grads = self._local_grads()
+            with torch.no_grad():
+                cs = [-g * s.d for g, s in zip(grads, self.shards)]
+            if variant == "H":
+                # forward-difference HVP along the surviving residual: H d_S ~ (g(theta + eta d_S) - g) / eta
+                self.restore(perturb=eta)
+                self.model.zero_grad(set_to_none=True)
+                loss_fn(batch).backward()
+                grads2 = self._local_grads()
+                self.restore()
+                with torch.no_grad():
+                    for c, g, g2, s in zip(cs, grads, grads2, self.shards):
+                        c.add_(0.5 * s.d * (g2 - g) / eta)
+                del grads2
+            with torch.no_grad():
+                for c, s in zip(cs, self.shards):
+                    s.u.add_(c)
+                    s.v.add_(c * c)
+            del grads, cs
+            n += 1
+        self.model.zero_grad(set_to_none=True)
+        return n
+
+    @torch.no_grad()
+    def scores(self, n_batches: int, kappa: float) -> list[torch.Tensor]:
+        out = []
+        for s in self.shards:
+            mean = s.u / n_batches
+            sc = mean.abs()
+            if kappa > 0 and n_batches >= 2:
+                var = ((s.v - s.u * mean) / (n_batches - 1)).clamp_min(0)
+                sc = sc + kappa * var.sqrt() / math.sqrt(n_batches)
+            out.append(sc)
+        return out
+
+    # ---------------------------------------------------------------- selection
+    @torch.no_grad()
+    def select(self, scores: list[torch.Tensor], target_deleted: int, stats: RoundStats,
+               mean_attr: Optional[list[torch.Tensor]] = None) -> None:
+        """Delete survivors in ascending score order until target_deleted entries are deleted overall."""
+        calls0 = self.comm.calls
+        already = self.deleted()
+        need = target_deleted - already
+        if need <= 0:
+            return
+        bits = []
+        for sc, s in zip(scores, self.shards):
+            x = sc.float().clamp_min(0).nan_to_num(nan=float("inf"), posinf=float("inf")).view(torch.int32)
+            bits.append(torch.where(s.keep, x, torch.full_like(x, torch.iinfo(torch.int32).max)))
+
+        def count_le(t: int) -> int:
+            return self.comm.sum_int(sum(int((b <= t).sum()) for b in bits), self.device)
+
+        lo, hi, lo_count = -1, INF_BITS, 0
+        survivors = self.n_total - already
+        assert need <= survivors
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            c = count_le(mid)
+            stats.bisection_steps += 1
+            if c >= need:
+                hi = mid
+            else:
+                lo, lo_count = mid, c
+        tau = hi
+        need_ties = need - lo_count
+
+        # ties at tau, ordered by global key
+        tied_keys = []
+        for b, s in zip(bits, self.shards):
+            pos = (b == tau).nonzero()
+            tied_keys.append((s.order << KEY_SHIFT) + s.flat_index(pos) if pos.numel() else
+                             torch.empty(0, dtype=torch.int64, device=b.device))
+        n_tied = self.comm.sum_int(sum(k.numel() for k in tied_keys), self.device)
+        assert need_ties <= n_tied
+        if need_ties == n_tied:
+            kmax = (1 << 62)
+        else:
+            klo, khi = -1, (len(self.shards) << KEY_SHIFT)
+            while khi - klo > 1:
+                mid = (klo + khi) // 2
+                c = self.comm.sum_int(sum(int((k <= mid).sum()) for k in tied_keys), self.device)
+                stats.tie_steps += 1
+                if c >= need_ties:
+                    khi = mid
+                else:
+                    klo = mid
+            kmax = khi
+
+        predicted = 0.0
+        for b, s, k in zip(bits, self.shards, tied_keys):
+            drop = b < tau
+            pos = (b == tau).nonzero()
+            if pos.numel():
+                sel = pos[k <= kmax]
+                drop[sel[:, 0], sel[:, 1]] = True
+            if mean_attr is not None:
+                predicted += float(mean_attr[s.order][drop].sum())
+            s.keep &= ~drop
+        stats.predicted_change = self.comm_sum_float(predicted)
+        got = self.deleted()
+        assert got == target_deleted, (got, target_deleted)
+        stats.collectives += self.comm.calls - calls0
+
+    def comm_sum_float(self, x: float) -> float:
+        if self.comm.local_only or not dist.is_initialized():
+            return x
+        t = torch.tensor([x], dtype=torch.float64, device=self.device)
+        dist.all_reduce(t, group=self.comm.count_group)
+        return float(t.item())
+
+    # ---------------------------------------------------------------- driver
+    def run(self, loss_fn, batches_per_round: Sequence[Sequence[object]], rate: float, kappa: float,
+            variant: str = "G", eta: float = 0.1, sync: Callable[[], None] = lambda: None) -> list[RoundStats]:
+        K = len(batches_per_round)
+        out = []
+        for k in range(1, K + 1):
+            st = RoundStats(round=k, target_deleted=int(math.floor((1 - (1 - rate) ** (k / K)) * self.n_total)))
+            if k == K:
+                st.target_deleted = int(math.floor(rate * self.n_total))
+            t0 = time.perf_counter()
+            self.restore()
+            sync()
+            st.restore_seconds = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            nb = self.score_round(loss_fn, batches_per_round[k - 1], variant, eta)
+            sync()
+            st.scoring_seconds = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            sc = self.scores(nb, kappa)
+            mean_attr = [s.u / nb for s in self.shards]
+            self.select(sc, st.target_deleted, st, mean_attr)
+            sync()
+            st.selection_seconds = time.perf_counter() - t0
+            del sc, mean_attr
+            out.append(st)
+        self.restore()
+        return out
+
+    def state_bytes(self) -> int:
+        """Bytes of DACP state held on this rank (b, d, keep, u, v)."""
+        n = 0
+        for s in self.shards:
+            n += s.b.numel() * s.b.element_size() + s.d.numel() * 4 + s.keep.numel()
+            n += 2 * s.d.numel() * 4
+        return n
+
+    # ---------------------------------------------------------------- identity
+    @torch.no_grad()
+    def fingerprint(self) -> dict:
+        """Order-independent digest of the deleted set: count and two modular key sums."""
+        p = 2147483647
+        cnt, s1, s2 = 0, 0, 0
+        for s in self.shards:
+            pos = (~s.keep).nonzero()
+            if not pos.numel():
+                continue
+            key = ((s.order << KEY_SHIFT) + s.flat_index(pos)) % p
+            cnt += key.numel()
+            s1 = (s1 + int((key % p).sum() % p)) % p
+            s2 = (s2 + int(((key * key) % p).sum() % p)) % p
+        c, a, b = self.comm.sum_vec([cnt, s1, s2], self.device)
+        return {"deleted": c, "key_sum": a % p, "key_sq_sum": b % p}

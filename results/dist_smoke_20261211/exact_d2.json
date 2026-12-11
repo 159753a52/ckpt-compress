@@ -1,0 +1,102 @@
+{
+ "args": {
+  "model": "/lihongliang/fangzl/dacp-assets/data/models/pythia-410m",
+  "checkpoint": "ckpt/pythia410m_alpaca_200",
+  "tokens": "data/alpaca_pythia.bin",
+  "seq_len": 512,
+  "micro_batch": 4,
+  "train_steps": 0,
+  "resume_steps": 0,
+  "lr": 1e-05,
+  "warmup": 50,
+  "rates": "0.9",
+  "methods": "dacp-g",
+  "rounds": 4,
+  "batches": 4,
+  "shared_batches": false,
+  "kappa": 1.0,
+  "eta": 0.1,
+  "eval_batches": 32,
+  "shard": "full",
+  "param_dtype": "fp32",
+  "ref_dtype": "bf16",
+  "act_ckpt": false,
+  "drop_optimizer": false,
+  "deterministic": true,
+  "save_theta": null,
+  "save_masks": "masks/d2",
+  "out": "results/exact_d2.json"
+ },
+ "world": 1,
+ "gpu": "NVIDIA A30",
+ "torch": "2.7.0+cu126",
+ "build_seconds": 7.907695785164833,
+ "loss_theta": 2.012280195951462,
+ "selector_init_seconds": 0.27558380365371704,
+ "eligible_entries": 301989888,
+ "dacp_state_bytes_per_rank": 4529848320.0,
+ "results": [
+  {
+   "method": "dacp-g",
+   "rate": 0.9,
+   "selection_seconds": 14.359872981905937,
+   "heldout_loss": 2.081225022673607,
+   "collectives": 277,
+   "collective_seconds_rank0": 0.02686430513858795,
+   "peak_memory_bytes": 12550744064.0,
+   "fingerprint": {
+    "deleted": 271790899,
+    "key_sum": 2027626031,
+    "key_sq_sum": 1264697812
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 132168494,
+     "scoring_seconds": 2.7616100162267685,
+     "selection_seconds": 0.9323965311050415,
+     "restore_seconds": 0.019054681062698364,
+     "bisection_steps": 31,
+     "tie_steps": 46,
+     "collectives": 80,
+     "predicted_change": -0.0005773537602351553
+    },
+    {
+     "round": 2,
+     "target_deleted": 206492300,
+     "scoring_seconds": 2.7439814656972885,
+     "selection_seconds": 0.6804267168045044,
+     "restore_seconds": 0.01950998604297638,
+     "bisection_steps": 31,
+     "tie_steps": 0,
+     "collectives": 34,
+     "predicted_change": -0.0013002912197634942
+    },
+    {
+     "round": 3,
+     "target_deleted": 248287648,
+     "scoring_seconds": 2.7374480962753296,
+     "selection_seconds": 0.831362172961235,
+     "restore_seconds": 0.019104868173599243,
+     "bisection_steps": 31,
+     "tie_steps": 47,
+     "collectives": 81,
+     "predicted_change": 0.0031458436719731253
+    },
+    {
+     "round": 4,
+     "target_deleted": 271790899,
+     "scoring_seconds": 2.7410742193460464,
+     "selection_seconds": 0.831935316324234,
+     "restore_seconds": 0.0191003680229187,
+     "bisection_steps": 31,
+     "tie_steps": 47,
+     "collectives": 81,
+     "predicted_change": 0.01018960550754855
+    }
+   ],
+   "damage_millinats": 68.94482672214508
+  }
+ ],
+ "total_seconds": 38.12330186367035
+}
