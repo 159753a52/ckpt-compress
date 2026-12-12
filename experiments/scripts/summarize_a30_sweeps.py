@@ -23,8 +23,9 @@ def load(roots):
             cfg, rep = re.match(r"(.+)_rep(\d+)\.json", f.name).groups()
             rec = json.loads(f.read_text())
             key = (cfg, int(rep))
-            if key in merged:
-                merged[key]["results"] += rec.get("results", [])
+            if key in merged:  # a rule already in an earlier root for this checkpoint is not repeated
+                seen = {(r["method"], r["rate"]) for r in merged[key]["results"]}
+                merged[key]["results"] += [r for r in rec.get("results", []) if (r["method"], r["rate"]) not in seen]
             else:
                 merged[key] = rec
     runs = defaultdict(list)
@@ -60,7 +61,12 @@ def main():
         lines.append(f"\n## {cfg}  (loss_theta {theta:.4f}, reps {sorted(rep for rep, _ in reps)})\n")
         lines.append("| method | " + " | ".join(f"{100 * r:g}%" for r in rates) + " |")
         lines.append("|---|" + "---|" * len(rates))
+        # candidates for rho: the magnitude-term variants and DACP-G itself (rho = 0) at the same K x B and kappa
         rho_methods = [m for m in cell if m.startswith("dacp-g-rho")]
+        if rho_methods:
+            base = "dacp-g:" + ":".join(rho_methods[0].split(":")[1:-1])
+            if base in cell:
+                rho_methods = [base] + rho_methods
         for m in cell:
             row = []
             for rt in rates:
@@ -72,7 +78,8 @@ def main():
             for rt in rates:
                 best = min(rho_methods, key=lambda m: mean([x[1] for x in cell[m].get(rt, [])]) if cell[m].get(rt) else 1e9)
                 v = [x[0] for x in cell[best].get(rt, [])]
-                row.append(f"{mean(v):.1f} [{best.split(':')[-1]}]" if v else "")
+                tag = best.split(":")[-1] if best.startswith("dacp-g-rho") else "r0"
+                row.append(f"{mean(v):.1f} [{tag}]" if v else "")
             lines.append("| G_rho (calib) | " + " | ".join(row) + " |")
         ex = cell.get("excp-official")
         if ex:
