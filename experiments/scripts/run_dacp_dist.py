@@ -306,7 +306,7 @@ def train(model, data, steps, args, start=0, tag="train", opt=None, hook=None):
         for g in opt.param_groups:
             g["lr"] = args.lr * min(1.0, (s + 1) / max(1, args.warmup))
         with train_autocast():
-            loss = loss_fn(model)(data.batch("train", s, dist.get_rank(), args.micro_batch))
+            loss = loss_fn(model)(data.batch("train", s + args.data_offset, dist.get_rank(), args.micro_batch))
         loss.backward()
         sync_replicas(model, REPLICA_GROUP)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -597,6 +597,8 @@ def main():
                     help="long run: reference of each residual checkpoint")
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--write-dir", help="time writing each full and compressed checkpoint here (files are removed)")
+    ap.add_argument("--data-offset", type=int, default=0,
+                    help="added to the training batch index (e.g. the updates of an earlier stage, so batches are not reused)")
     ap.add_argument("--save-theta", help="directory to save the trained checkpoint theta (safetensors)")
     ap.add_argument("--save-masks", help="directory for the gathered deleted sets (packed bits)")
     ap.add_argument("--out", required=True)
