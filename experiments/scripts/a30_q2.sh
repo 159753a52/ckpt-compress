@@ -6,7 +6,7 @@
 # batches and run in repetition 0 only.
 #   a30_q2.sh CONFIG REP [torchrun launch args]     e.g. a30_q2.sh p160m_alpaca 0
 # CONFIG: p160m_alpaca gpt2_alpaca gpt2_wt2 p410m_alpaca p1b_alpaca. Env: MB (default 2),
-# RATES, METHODS (override), OUT (default results/q2).
+# RATES, METHODS (override), OUT (default results/q2), EXTRA (more run_dacp_dist arguments).
 set -e
 cd /lihongliang/fangzl/dacp-dist
 PY=/lihongliang/zm/miniconda3/envs/fangzl/bin/python
@@ -29,5 +29,5 @@ LAUNCH=${*:---standalone --nproc-per-node 1}
 $PY -m torch.distributed.run $LAUNCH experiments/scripts/run_dacp_dist.py \
   --model "$M" --checkpoint "ckpt/$cfg" --tokens "data/$(printf "$T" train)" --heldout-tokens "data/$(printf "$T" val)" \
   --seq-len 128 --micro-batch "${MB:-2}" --eval-batches 0 --calib-batches 64 --param-dtype fp32 --ref-dtype fp32 \
-  --rates "${RATES:-0.5,0.7,0.84,0.9,0.95,0.98}" --methods "${METHODS:-$DEF}" --score-offset $((rep * 100000)) \
+  --rates "${RATES:-0.5,0.7,0.84,0.9,0.95,0.98}" --methods "${METHODS:-$DEF}" --score-offset $((rep * 100000)) ${EXTRA} \
   --out "$OUT/${cfg}_rep$rep.json"
