@@ -1,0 +1,251 @@
+{
+ "args": {
+  "model": "/lihongliang/fangzl/dacp-assets/data/models/pythia-410m-init-seed0",
+  "checkpoint": null,
+  "tokens": "data/fineweb_pythia_train.bin",
+  "heldout_tokens": "data/fineweb_pythia_val.bin",
+  "seq_len": 1024,
+  "micro_batch": 8,
+  "train_steps": 2000,
+  "resume_steps": 0,
+  "lr": 0.0002,
+  "warmup": 500,
+  "log_every": 50,
+  "rates": "0.9",
+  "methods": "excp",
+  "rounds": 16,
+  "batches": 16,
+  "shared_batches": false,
+  "kappa": 1.0,
+  "eta": 0.1,
+  "rho": 4.0,
+  "score_offset": 0,
+  "calib_batches": 0,
+  "eval_batches": 16,
+  "shard": "full",
+  "model_group": 0,
+  "param_dtype": "bf16-autocast",
+  "score_dtype": "auto",
+  "score_attn": "math",
+  "ref_dtype": "fp32",
+  "act_ckpt": true,
+  "drop_optimizer": false,
+  "deterministic": true,
+  "failures": "",
+  "reference": "pretrained",
+  "eval_every": 500,
+  "write_dir": null,
+  "data_offset": 0,
+  "save_theta": "ckpt/p410m_scratch2000",
+  "save_masks": null,
+  "out": "results/longrun/stage1.json"
+ },
+ "world": 1,
+ "gpu": "NVIDIA A30",
+ "torch": "2.7.0+cu126",
+ "build_seconds": 10.83452682197094,
+ "train": {
+  "steps": 2000,
+  "seconds": 3113.4947180598974,
+  "tokens_per_second": 5262.253989051028,
+  "seconds_per_step": 1.5567473590299488,
+  "train_loss": [
+   [
+    50,
+    8.753457069396973
+   ],
+   [
+    100,
+    7.730703830718994
+   ],
+   [
+    150,
+    7.150981903076172
+   ],
+   [
+    200,
+    6.857534885406494
+   ],
+   [
+    250,
+    6.7251410484313965
+   ],
+   [
+    300,
+    7.231078147888184
+   ],
+   [
+    350,
+    6.756781578063965
+   ],
+   [
+    400,
+    6.220625877380371
+   ],
+   [
+    450,
+    6.541408061981201
+   ],
+   [
+    500,
+    6.425745964050293
+   ],
+   [
+    550,
+    6.182265281677246
+   ],
+   [
+    600,
+    6.284290790557861
+   ],
+   [
+    650,
+    6.039167881011963
+   ],
+   [
+    700,
+    6.082192420959473
+   ],
+   [
+    750,
+    6.027661323547363
+   ],
+   [
+    800,
+    6.200708389282227
+   ],
+   [
+    850,
+    5.803750991821289
+   ],
+   [
+    900,
+    5.968484878540039
+   ],
+   [
+    950,
+    5.893135070800781
+   ],
+   [
+    1000,
+    5.843411922454834
+   ],
+   [
+    1050,
+    5.811128616333008
+   ],
+   [
+    1100,
+    5.674394607543945
+   ],
+   [
+    1150,
+    5.566675662994385
+   ],
+   [
+    1200,
+    5.850253582000732
+   ],
+   [
+    1250,
+    5.573044776916504
+   ],
+   [
+    1300,
+    5.302860736846924
+   ],
+   [
+    1350,
+    5.505953788757324
+   ],
+   [
+    1400,
+    5.401892185211182
+   ],
+   [
+    1450,
+    5.455210208892822
+   ],
+   [
+    1500,
+    5.676936626434326
+   ],
+   [
+    1550,
+    5.645744323730469
+   ],
+   [
+    1600,
+    5.341965675354004
+   ],
+   [
+    1650,
+    5.510878086090088
+   ],
+   [
+    1700,
+    5.386376857757568
+   ],
+   [
+    1750,
+    5.2684645652771
+   ],
+   [
+    1800,
+    5.420570373535156
+   ],
+   [
+    1850,
+    5.4044952392578125
+   ],
+   [
+    1900,
+    5.210444927215576
+   ],
+   [
+    1950,
+    5.350914001464844
+   ],
+   [
+    2000,
+    5.268372535705566
+   ]
+  ]
+ },
+ "loss_theta": 5.499777138233185,
+ "selector_init_seconds": 0.7224408537149429,
+ "eligible_entries": 301989888,
+ "dacp_state_bytes_per_rank": 5133828096.0,
+ "results": [
+  {
+   "method": "excp",
+   "rule": "excp",
+   "rate": 0.9,
+   "selection_seconds": 0.6833083927631378,
+   "heldout_loss": 7.711484491825104,
+   "collectives": 35,
+   "collective_seconds_rank0": 0.0035498887300491333,
+   "peak_memory_bytes": 10123674624.0,
+   "fingerprint": {
+    "deleted": 271790899,
+    "key_sum": 540154587,
+    "key_sq_sum": 1136365266
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 271790899,
+     "scoring_seconds": 0.0,
+     "selection_seconds": 0.0,
+     "restore_seconds": 0.0,
+     "bisection_steps": 31,
+     "tie_steps": 0,
+     "collectives": 34,
+     "predicted_change": 0.0
+    }
+   ],
+   "damage_millinats": 2211.707353591919
+  }
+ ],
+ "total_seconds": 3162.968787059188
+}
