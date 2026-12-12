@@ -1,0 +1,80 @@
+{
+ "args": {
+  "model": "/lihongliang/fangzl/dacp-assets/data/models/pythia-410m",
+  "checkpoint": null,
+  "tokens": "data/fineweb_pythia_train.bin",
+  "heldout_tokens": "data/fineweb_pythia_val.bin",
+  "seq_len": 1024,
+  "micro_batch": 8,
+  "train_steps": 60,
+  "resume_steps": 0,
+  "lr": 1e-05,
+  "warmup": 50,
+  "log_every": 50,
+  "rates": "0.9",
+  "methods": "none,dacp-g,excp,excp-official,dacp-h,inshrinkerator",
+  "rounds": 1,
+  "batches": 8,
+  "shared_batches": false,
+  "kappa": 3.0,
+  "eta": 0.1,
+  "rho": 4.0,
+  "score_offset": 0,
+  "calib_batches": 0,
+  "eval_batches": 16,
+  "shard": "full",
+  "model_group": 0,
+  "param_dtype": "bf16-autocast",
+  "score_dtype": "auto",
+  "score_attn": "math",
+  "ref_dtype": "fp32",
+  "act_ckpt": true,
+  "drop_optimizer": false,
+  "deterministic": true,
+  "failures": "30",
+  "reference": "previous",
+  "eval_every": 30,
+  "write_dir": null,
+  "save_theta": null,
+  "save_masks": null,
+  "out": "results/longrun_smoke/longrun_none,dacp-g,excp,excp-official,dacp-h,inshrinkerator.json"
+ },
+ "world": 1,
+ "gpu": "NVIDIA A30",
+ "torch": "2.7.0+cu126",
+ "build_seconds": 6.582686021924019,
+ "trajectories": [
+  {
+   "method": "none",
+   "rate": 0.9,
+   "reference": "previous",
+   "eval": [
+    [
+     0,
+     2.994130328297615
+    ],
+    [
+     30,
+     2.9896709620952606
+    ],
+    [
+     60,
+     2.9977480620145798
+    ]
+   ],
+   "restorations": [],
+   "train": {
+    "steps": 60,
+    "seconds": 131.72233620285988,
+    "tokens_per_second": 3731.485594387206,
+    "seconds_per_step": 2.1953722700476646,
+    "train_loss": [
+     [
+      50,
+      2.8804731369018555
+     ]
+    ]
+   }
+  }
+ ]
+}

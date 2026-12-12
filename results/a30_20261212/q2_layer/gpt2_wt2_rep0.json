@@ -1,0 +1,414 @@
+{
+ "args": {
+  "model": "/lihongliang/fangzl/dacp-assets/dacp-v100-breadth-assets-20261012/models/gpt2",
+  "checkpoint": "ckpt/gpt2_wt2",
+  "tokens": "data/wt2_train_gpt2.bin",
+  "heldout_tokens": "data/wt2_val_gpt2.bin",
+  "seq_len": 128,
+  "micro_batch": 2,
+  "train_steps": 0,
+  "resume_steps": 0,
+  "lr": 1e-05,
+  "warmup": 50,
+  "log_every": 50,
+  "rates": "0.5,0.7,0.84,0.9,0.95,0.98",
+  "methods": "excp-layer,excp",
+  "rounds": 16,
+  "batches": 16,
+  "shared_batches": false,
+  "kappa": 1.0,
+  "eta": 0.1,
+  "rho": 4.0,
+  "score_offset": 0,
+  "calib_batches": 64,
+  "eval_batches": 0,
+  "shard": "full",
+  "model_group": 0,
+  "param_dtype": "fp32",
+  "score_dtype": "auto",
+  "score_attn": "math",
+  "ref_dtype": "fp32",
+  "act_ckpt": false,
+  "drop_optimizer": false,
+  "deterministic": false,
+  "failures": "",
+  "reference": "pretrained",
+  "eval_every": 500,
+  "write_dir": null,
+  "save_theta": null,
+  "save_masks": null,
+  "out": "results/q2_layer/gpt2_wt2_rep0.json"
+ },
+ "world": 1,
+ "gpu": "NVIDIA A30",
+ "torch": "2.7.0+cu126",
+ "build_seconds": 7.708985850214958,
+ "loss_theta": 3.5863448546104824,
+ "calib_loss_theta": 3.6343834325671196,
+ "selector_init_seconds": 0.15362140536308289,
+ "eligible_entries": 84934656,
+ "dacp_state_bytes_per_rank": 1443889152.0,
+ "results": [
+  {
+   "method": "excp-layer",
+   "rule": "excp-layer",
+   "calib_loss": 3.6347783282399178,
+   "rate": 0.5,
+   "selection_seconds": 2.265759065747261,
+   "heldout_loss": 3.5861481079121225,
+   "collectives": 111,
+   "collective_seconds_rank0": 0.03162504732608795,
+   "peak_memory_bytes": 2002508288.0,
+   "fingerprint": {
+    "deleted": 42467328,
+    "key_sum": 1826796545,
+    "key_sq_sum": 9357524
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 42467328,
+     "scoring_seconds": 0.0,
+     "selection_seconds": 0.0,
+     "restore_seconds": 0.0,
+     "bisection_steps": 31,
+     "tie_steps": 45,
+     "collectives": 79,
+     "predicted_change": 0.0
+    }
+   ],
+   "damage_millinats": -0.19674669835989533
+  },
+  {
+   "method": "excp",
+   "rule": "excp",
+   "calib_loss": 3.6337276436388493,
+   "rate": 0.5,
+   "selection_seconds": 2.549811437726021,
+   "heldout_loss": 3.5852806730368703,
+   "collectives": 80,
+   "collective_seconds_rank0": 0.05580355226993561,
+   "peak_memory_bytes": 2003034112.0,
+   "fingerprint": {
+    "deleted": 42467328,
+    "key_sum": 1136242141,
+    "key_sq_sum": 1763396522
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 42467328,
+     "scoring_seconds": 0.0,
+     "selection_seconds": 0.0,
+     "restore_seconds": 0.0,
+     "bisection_steps": 31,
+     "tie_steps": 45,
+     "collectives": 79,
+     "predicted_change": 0.0
+    }
+   ],
+   "damage_millinats": -1.0641815736120996
+  },
+  {
+   "method": "excp-layer",
+   "rule": "excp-layer",
+   "calib_loss": 3.6405413784086704,
+   "rate": 0.7,
+   "selection_seconds": 2.747904807329178,
+   "heldout_loss": 3.5911951667254733,
+   "collectives": 111,
+   "collective_seconds_rank0": 0.044888392090797424,
+   "peak_memory_bytes": 2002509824.0,
+   "fingerprint": {
+    "deleted": 59454259,
+    "key_sum": 962558651,
+    "key_sq_sum": 1870268370
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 59454259,
+     "scoring_seconds": 0.0,
+     "selection_seconds": 0.0,
+     "restore_seconds": 0.0,
+     "bisection_steps": 31,
+     "tie_steps": 45,
+     "collectives": 79,
+     "predicted_change": 0.0
+    }
+   ],
+   "damage_millinats": 4.8503121149909845
+  },
+  {
+   "method": "excp",
+   "rule": "excp",
+   "calib_loss": 3.637283034622669,
+   "rate": 0.7,
+   "selection_seconds": 1.481640800833702,
+   "heldout_loss": 3.588594149805836,
+   "collectives": 81,
+   "collective_seconds_rank0": 0.033753037452697754,
+   "peak_memory_bytes": 2003035648.0,
+   "fingerprint": {
+    "deleted": 59454259,
+    "key_sum": 1078422782,
+    "key_sq_sum": 1855129382
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 59454259,
+     "scoring_seconds": 0.0,
+     "selection_seconds": 0.0,
+     "restore_seconds": 0.0,
+     "bisection_steps": 31,
+     "tie_steps": 46,
+     "collectives": 80,
+     "predicted_change": 0.0
+    }
+   ],
+   "damage_millinats": 2.24929519535344
+  },
+  {
+   "method": "excp-layer",
+   "rule": "excp-layer",
+   "calib_loss": 3.666256792843342,
+   "rate": 0.84,
+   "selection_seconds": 5.2488643527030945,
+   "heldout_loss": 3.6177081196578507,
+   "collectives": 111,
+   "collective_seconds_rank0": 0.055351853370666504,
+   "peak_memory_bytes": 2002508288.0,
+   "fingerprint": {
+    "deleted": 71345111,
+    "key_sum": 1919679391,
+    "key_sq_sum": 425929035
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 71345111,
+     "scoring_seconds": 0.0,
+     "selection_seconds": 0.0,
+     "restore_seconds": 0.0,
+     "bisection_steps": 31,
+     "tie_steps": 45,
+     "collectives": 79,
+     "predicted_change": 0.0
+    }
+   ],
+   "damage_millinats": 31.363265047368305
+  },
+  {
+   "method": "excp",
+   "rule": "excp",
+   "calib_loss": 3.662726428359747,
+   "rate": 0.84,
+   "selection_seconds": 2.0887757390737534,
+   "heldout_loss": 3.6150408513767203,
+   "collectives": 80,
+   "collective_seconds_rank0": 0.04521198570728302,
+   "peak_memory_bytes": 2003035648.0,
+   "fingerprint": {
+    "deleted": 71345111,
+    "key_sum": 1876434249,
+    "key_sq_sum": 894362881
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 71345111,
+     "scoring_seconds": 0.0,
+     "selection_seconds": 0.0,
+     "restore_seconds": 0.0,
+     "bisection_steps": 31,
+     "tie_steps": 45,
+     "collectives": 79,
+     "predicted_change": 0.0
+    }
+   ],
+   "damage_millinats": 28.695996766237908
+  },
+  {
+   "method": "excp-layer",
+   "rule": "excp-layer",
+   "calib_loss": 3.703172229230404,
+   "rate": 0.9,
+   "selection_seconds": 3.260076403617859,
+   "heldout_loss": 3.6558679207084106,
+   "collectives": 112,
+   "collective_seconds_rank0": 0.043521344661712646,
+   "peak_memory_bytes": 2002508800.0,
+   "fingerprint": {
+    "deleted": 76441190,
+    "key_sum": 1884507255,
+    "key_sq_sum": 625314805
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 76441190,
+     "scoring_seconds": 0.0,
+     "selection_seconds": 0.0,
+     "restore_seconds": 0.0,
+     "bisection_steps": 31,
+     "tie_steps": 46,
+     "collectives": 80,
+     "predicted_change": 0.0
+    }
+   ],
+   "damage_millinats": 69.52306609792825
+  },
+  {
+   "method": "excp",
+   "rule": "excp",
+   "calib_loss": 3.7011670656502247,
+   "rate": 0.9,
+   "selection_seconds": 1.5504490286111832,
+   "heldout_loss": 3.6540954852841563,
+   "collectives": 80,
+   "collective_seconds_rank0": 0.028354138135910034,
+   "peak_memory_bytes": 2003036672.0,
+   "fingerprint": {
+    "deleted": 76441190,
+    "key_sum": 1837191469,
+    "key_sq_sum": 1971055134
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 76441190,
+     "scoring_seconds": 0.0,
+     "selection_seconds": 0.0,
+     "restore_seconds": 0.0,
+     "bisection_steps": 31,
+     "tie_steps": 45,
+     "collectives": 79,
+     "predicted_change": 0.0
+    }
+   ],
+   "damage_millinats": 67.75063067367392
+  },
+  {
+   "method": "excp-layer",
+   "rule": "excp-layer",
+   "calib_loss": 3.7741899378597736,
+   "rate": 0.95,
+   "selection_seconds": 2.4804947078227997,
+   "heldout_loss": 3.726888732074462,
+   "collectives": 112,
+   "collective_seconds_rank0": 0.03528830409049988,
+   "peak_memory_bytes": 2002509312.0,
+   "fingerprint": {
+    "deleted": 80687923,
+    "key_sum": 1444785008,
+    "key_sq_sum": 1011488618
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 80687923,
+     "scoring_seconds": 0.0,
+     "selection_seconds": 0.0,
+     "restore_seconds": 0.0,
+     "bisection_steps": 31,
+     "tie_steps": 46,
+     "collectives": 80,
+     "predicted_change": 0.0
+    }
+   ],
+   "damage_millinats": 140.54387746397978
+  },
+  {
+   "method": "excp",
+   "rule": "excp",
+   "calib_loss": 3.773519027978182,
+   "rate": 0.95,
+   "selection_seconds": 2.026911899447441,
+   "heldout_loss": 3.725887923879722,
+   "collectives": 81,
+   "collective_seconds_rank0": 0.04759889841079712,
+   "peak_memory_bytes": 2003027968.0,
+   "fingerprint": {
+    "deleted": 80687923,
+    "key_sum": 2145767768,
+    "key_sq_sum": 373831411
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 80687923,
+     "scoring_seconds": 0.0,
+     "selection_seconds": 0.0,
+     "restore_seconds": 0.0,
+     "bisection_steps": 31,
+     "tie_steps": 46,
+     "collectives": 80,
+     "predicted_change": 0.0
+    }
+   ],
+   "damage_millinats": 139.54306926923942
+  },
+  {
+   "method": "excp-layer",
+   "rule": "excp-layer",
+   "calib_loss": 3.8644142411649227,
+   "rate": 0.98,
+   "selection_seconds": 2.0086926221847534,
+   "heldout_loss": 3.816975641004818,
+   "collectives": 66,
+   "collective_seconds_rank0": 0.023979604244232178,
+   "peak_memory_bytes": 2002511872.0,
+   "fingerprint": {
+    "deleted": 83235962,
+    "key_sum": 958585810,
+    "key_sq_sum": 1203194746
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 83235962,
+     "scoring_seconds": 0.0,
+     "selection_seconds": 0.0,
+     "restore_seconds": 0.0,
+     "bisection_steps": 31,
+     "tie_steps": 0,
+     "collectives": 34,
+     "predicted_change": 0.0
+    }
+   ],
+   "damage_millinats": 230.63078639433553
+  },
+  {
+   "method": "excp",
+   "rule": "excp",
+   "calib_loss": 3.8642591051757336,
+   "rate": 0.98,
+   "selection_seconds": 2.1697335839271545,
+   "heldout_loss": 3.8165867564604454,
+   "collectives": 81,
+   "collective_seconds_rank0": 0.04143248498439789,
+   "peak_memory_bytes": 2003016192.0,
+   "fingerprint": {
+    "deleted": 83235962,
+    "key_sum": 989480991,
+    "key_sq_sum": 906481418
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 83235962,
+     "scoring_seconds": 0.0,
+     "selection_seconds": 0.0,
+     "restore_seconds": 0.0,
+     "bisection_steps": 31,
+     "tie_steps": 46,
+     "collectives": 80,
+     "predicted_change": 0.0
+    }
+   ],
+   "damage_millinats": 230.24190184996309
+  }
+ ],
+ "total_seconds": 378.2985082566738
+}

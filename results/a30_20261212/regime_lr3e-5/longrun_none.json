@@ -1,0 +1,141 @@
+{
+ "args": {
+  "model": "/lihongliang/fangzl/dacp-assets/data/models/pythia-410m-step10000",
+  "checkpoint": null,
+  "tokens": "data/fineweb_pythia_train.bin",
+  "heldout_tokens": "data/fineweb_pythia_val.bin",
+  "seq_len": 1024,
+  "micro_batch": 8,
+  "train_steps": 600,
+  "resume_steps": 0,
+  "lr": 3e-05,
+  "warmup": 100,
+  "log_every": 50,
+  "rates": "0.9",
+  "methods": "none",
+  "rounds": 1,
+  "batches": 8,
+  "shared_batches": false,
+  "kappa": 3.0,
+  "eta": 0.1,
+  "rho": 4.0,
+  "score_offset": 0,
+  "calib_batches": 0,
+  "eval_batches": 16,
+  "shard": "full",
+  "model_group": 0,
+  "param_dtype": "bf16-autocast",
+  "score_dtype": "auto",
+  "score_attn": "math",
+  "ref_dtype": "fp32",
+  "act_ckpt": true,
+  "drop_optimizer": false,
+  "deterministic": true,
+  "failures": "2000,4000,6000,8000",
+  "reference": "previous",
+  "eval_every": 100,
+  "write_dir": null,
+  "save_theta": null,
+  "save_masks": null,
+  "out": "results/regime_lr3e-5/longrun_none.json"
+ },
+ "world": 1,
+ "gpu": "NVIDIA A30",
+ "torch": "2.7.0+cu126",
+ "build_seconds": 6.683814153075218,
+ "trajectories": [
+  {
+   "method": "none",
+   "rate": 0.9,
+   "reference": "previous",
+   "eval": [
+    [
+     0,
+     3.2993239611387253
+    ],
+    [
+     100,
+     3.2821232676506042
+    ],
+    [
+     200,
+     3.294302687048912
+    ],
+    [
+     300,
+     3.2977984845638275
+    ],
+    [
+     400,
+     3.299325406551361
+    ],
+    [
+     500,
+     3.299784943461418
+    ],
+    [
+     600,
+     3.3026905953884125
+    ]
+   ],
+   "restorations": [],
+   "train": {
+    "steps": 600,
+    "seconds": 933.464051052928,
+    "tokens_per_second": 5265.548249507581,
+    "seconds_per_step": 1.5557734184215466,
+    "train_loss": [
+     [
+      50,
+      3.148012638092041
+     ],
+     [
+      100,
+      3.1736836433410645
+     ],
+     [
+      150,
+      3.2370388507843018
+     ],
+     [
+      200,
+      3.0640156269073486
+     ],
+     [
+      250,
+      3.0584919452667236
+     ],
+     [
+      300,
+      3.017180919647217
+     ],
+     [
+      350,
+      3.1575675010681152
+     ],
+     [
+      400,
+      3.040936231613159
+     ],
+     [
+      450,
+      3.021456718444824
+     ],
+     [
+      500,
+      3.3561489582061768
+     ],
+     [
+      550,
+      3.220200300216675
+     ],
+     [
+      600,
+      3.1636884212493896
+     ]
+    ]
+   }
+  }
+ ],
+ "total_seconds": 1051.543739914894
+}
