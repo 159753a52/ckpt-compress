@@ -10,7 +10,7 @@ PY=/lihongliang/zm/miniconda3/envs/fangzl/bin/python
 m=$1; shift
 OUT=${OUT:-results/longrun}
 mkdir -p "$OUT"
-export CUBLAS_WORKSPACE_CONFIG=:4096:8
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 $PY -m torch.distributed.run ${LAUNCH:---standalone --nproc-per-node 1} experiments/scripts/run_dacp_dist.py \
   --model /lihongliang/fangzl/dacp-assets/data/models/pythia-410m \
   --tokens data/fineweb_pythia_train.bin --heldout-tokens data/fineweb_pythia_val.bin \
