@@ -94,6 +94,11 @@ def select_excp(sel, rate):
 
 def apply(sel, model, batches, variant):
     """variant: G, H, G-rho (magnitude term), or excp@rate (official ExCP rule)."""
+    if variant.startswith("layer@"):
+        rate = float(variant[6:])
+        target = int(rate * sel.n_total)
+        sel.select(sel.excp_layer_scores(rate), target, RoundStats(round=1, target_deleted=target))
+        return {"per_tensor": [int((~s.keep).sum()) for s in sel.shards], "rate": rate}
     if variant.startswith("excp@"):
         info = select_excp(sel, float(variant[5:]))
         return {"uncapped": info["uncapped"], "medians": sel.medians([s.d.abs() for s in sel.shards])}
@@ -111,6 +116,9 @@ def serial(variant, world, replicas=1):
     rows = world // replicas * MB
     batches = [[x[r * rows:(r + 1) * rows] for x in rnd for r in range(replicas)] for rnd in global_batches(world)]
     info = apply(sel, model, batches, variant)
+    if "per_tensor" in info:  # serial: every tensor loses floor(rate * n_t) entries up to ties
+        for s, k in zip(sel.shards, info["per_tensor"]):
+            assert abs(k - int(info["rate"] * s.d.numel())) <= 1, (s.name, k, s.d.numel())
     if "medians" in info:  # the bisected medians are torch.median of |d| (float32)
         want = [float(s.d.abs().float().median()) for s in sel.shards]
         assert info["medians"] == want, (info["medians"], want)
@@ -176,12 +184,16 @@ def test_dacp_g_rho():
     check("G-rho")
 
 
+def test_excp_layer():
+    check("layer@0.9")
+
+
 def test_excp_official():
     check("excp@0.5")   # within the reach of the 2.5 x median cap
     check("excp@0.95")  # beyond it: uncapped per-tensor rule
 
 
 if __name__ == "__main__":
-    for v in sys.argv[1:] or ["G", "H", "G-rho", "excp@0.5", "excp@0.95"]:
+    for v in sys.argv[1:] or ["G", "H", "G-rho", "layer@0.9", "excp@0.5", "excp@0.95"]:
         check(v)
     print("PASS")

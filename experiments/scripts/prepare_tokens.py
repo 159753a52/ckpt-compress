@@ -12,8 +12,25 @@ from pathlib import Path
 import numpy as np
 
 
+def alpaca_split(rows, split):
+    """The train/validation split of experiments/lib/data.py: 1000 validation examples drawn by
+    random_split with generator seed 0, formatted with the same instruction template."""
+    import torch
+    from torch.utils.data import random_split
+    n_val = min(1000, max(1, len(rows) // 10))
+    tr, va = random_split(range(len(rows)), [len(rows) - n_val, n_val], generator=torch.Generator().manual_seed(0))
+    for i in (tr if split == "train" else va).indices:
+        r = rows[i]
+        t = f"### Instruction:\n{r['instruction']}\n"
+        if r.get("input"):
+            t += f"### Input:\n{r['input']}\n"
+        yield t + f"### Response:\n{r['output']}"
+
+
 def texts(args):
-    if args.jsonl or args.json:
+    if args.alpaca_split:
+        yield from alpaca_split(json.load(open(args.json, encoding="utf-8")), args.alpaca_split)
+    elif args.jsonl or args.json:
         rows = json.load(open(args.json, encoding="utf-8")) if args.json else \
             (json.loads(line) for line in open(args.jsonl, encoding="utf-8"))
         for r in rows:
@@ -32,6 +49,8 @@ def main():
     ap.add_argument("--tokenizer", required=True)
     ap.add_argument("--jsonl")
     ap.add_argument("--json", help="JSON array of records (e.g. alpaca_data.json)")
+    ap.add_argument("--alpaca-split", choices=("train", "val"),
+                    help="with --json alpaca_data.json: the fine-tuning split of experiments/lib/data.py")
     ap.add_argument("--txt")
     ap.add_argument("--hf")
     ap.add_argument("--hf-config")

@@ -333,10 +333,27 @@ class DACPSelector:
     # ---------------------------------------------------------------- official ExCP rule
     @torch.no_grad()
     def medians(self, values: Sequence[torch.Tensor]) -> list[float]:
-        """Lower median (torch.median) of each parameter's non-negative values over the count group,
+        """Lower median (torch.median) of each parameter's non-negative values over the count group."""
+        return self.order_stats(values, [(math.prod(s.gshape) - 1) // 2 + 1 for s in self.shards])
+
+    @torch.no_grad()
+    def excp_layer_scores(self, rate: float) -> list[torch.Tensor]:
+        """Per-tensor magnitude rule with one deletion rate in every tensor: |d| / q_t, where q_t is the
+        floor(rate * n_t)-th smallest |d| of tensor t, so the common threshold 1 deletes floor(rate * n_t)
+        entries of every tensor (up to ties)."""
+        need = [max(1, math.floor(rate * math.prod(s.gshape))) for s in self.shards]
+        q = self.order_stats([s.d.abs() for s in self.shards], need)
+        out = []
+        for s, qt in zip(self.shards, q):
+            a = s.d.abs()
+            out.append(a / qt if qt > 0 else torch.where(a == 0, torch.zeros_like(a), torch.full_like(a, float("inf"))))
+        return out
+
+    @torch.no_grad()
+    def order_stats(self, values: Sequence[torch.Tensor], need: Sequence[int]) -> list[float]:
+        """need[t]-th smallest of each parameter's non-negative values over the count group,
         by bisection over float32 bit patterns with one vector all-reduce per step."""
         bits = [v.float().clamp_min(0).contiguous().view(torch.int32) for v in values]
-        need = [(math.prod(s.gshape) - 1) // 2 + 1 for s in self.shards]
         lo, hi = [-1] * len(bits), [INF_BITS] * len(bits)
         while any(h - l > 1 for l, h in zip(lo, hi)):
             mid = [(l + h) // 2 for l, h in zip(lo, hi)]

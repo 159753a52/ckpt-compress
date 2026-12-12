@@ -48,16 +48,33 @@ def log(*a):
 
 # ------------------------------------------------------------------ data
 class Tokens:
-    """Contiguous windows from a uint32 token file; train, scoring and held-out ranges are disjoint."""
+    """Contiguous windows from a uint32 token file; train, scoring and held-out ranges are disjoint.
 
-    def __init__(self, path, seq_len):
+    With a separate held-out file (e.g. a validation split), training and scoring windows come
+    from the first 90% and the last 10% of the main file, and held-out windows tile the held-out
+    file without overlap."""
+
+    def __init__(self, path, seq_len, heldout_path=None):
         self.a = np.memmap(path, dtype=np.uint32, mode="r")
         self.T = seq_len
         n = len(self.a) - seq_len - 1
-        self.ranges = {"train": (0, int(n * 0.90)), "score": (int(n * 0.90), int(n * 0.95)),
-                       "heldout": (int(n * 0.95), n)}
+        self.h = None
+        if heldout_path:
+            self.h = np.memmap(heldout_path, dtype=np.uint32, mode="r")
+            self.ranges = {"train": (0, int(n * 0.90)), "score": (int(n * 0.90), n)}
+        else:
+            self.ranges = {"train": (0, int(n * 0.90)), "score": (int(n * 0.90), int(n * 0.95)),
+                           "heldout": (int(n * 0.95), n)}
+
+    def heldout_batches(self, mb):
+        """Number of held-out steps that tile the held-out file (each rank reads mb windows per step)."""
+        return ((len(self.h) - 1) // self.T) // (dist.get_world_size() * mb)
 
     def batch(self, split, step, rank, mb, seed=0):
+        if split == "heldout" and self.h is not None:
+            first = (step * dist.get_world_size() + rank) * mb
+            x = np.stack([self.h[w * self.T:(w + 1) * self.T + 1] for w in range(first, first + mb)])
+            return torch.from_numpy(x.astype(np.int64)).cuda(non_blocking=True)
         lo, hi = self.ranges[split]
         g = np.random.default_rng([seed, {"train": 1, "score": 2, "heldout": 3}[split], step])
         starts = g.integers(lo, hi, size=(dist.get_world_size() * mb,))[rank * mb:(rank + 1) * mb]
@@ -105,7 +122,7 @@ class SafeReader:
 def resolve(reader, name, tie_to=None):
     if reader.has(name):
         return name
-    for cand in (name.replace("model.", "", 1), "model." + name):
+    for cand in (name.replace("model.", "", 1), "model." + name, name.replace("transformer.", "", 1)):
         if reader.has(cand):
             return cand
     if tie_to and reader.has(tie_to):
@@ -132,8 +149,13 @@ def load_local(model, path, tie_name=None):
 
 @torch.no_grad()
 def init_buffers(model):
-    """Recreate non-persistent buffers lost on the meta device (rotary frequencies)."""
+    """Recreate non-persistent buffers lost on the meta device (rotary frequencies, GPT-2 causal mask)."""
     for m in model.modules():
+        if type(m).__name__ == "GPT2Attention":
+            n = m.config.max_position_embeddings
+            m.register_buffer("bias", torch.tril(torch.ones((n, n), dtype=torch.bool, device="cuda")).view(1, 1, n, n),
+                              persistent=False)
+            m.register_buffer("masked_bias", torch.tensor(-1e4, device="cuda"), persistent=False)
         if hasattr(m, "rope_init_fn") and hasattr(m, "inv_freq"):
             inv, scale = m.rope_init_fn(m.config, torch.device("cuda"))
             m.register_buffer("inv_freq", inv, persistent=False)
@@ -230,12 +252,27 @@ def scoring_kernels():
 def heldout(model, data, args):
     model.eval()
     tot = torch.zeros(1, device="cuda", dtype=torch.float64)
-    for i in range(args.eval_batches):
+    nb = args.eval_batches or data.heldout_batches(args.micro_batch)
+    for i in range(nb):
         tot += loss_fn(model)(data.batch("heldout", i, dist.get_rank(), args.micro_batch, seed=7)).double()
     dist.all_reduce(tot)
     model.train()
     reshard_all(model)
-    return float(tot.item()) / (args.eval_batches * dist.get_world_size())
+    return float(tot.item()) / (nb * dist.get_world_size())
+
+
+@torch.no_grad()
+def calib_loss(model, data, args):
+    """Loss on calibration batches drawn from the training-side scoring range (never the held-out
+    data), for choosing settings such as rho."""
+    model.eval()
+    tot = torch.zeros(1, device="cuda", dtype=torch.float64)
+    for i in range(args.calib_batches):
+        tot += loss_fn(model)(data.batch("score", 900_000 + i, dist.get_rank(), args.micro_batch, seed=11)).double()
+    dist.all_reduce(tot)
+    model.train()
+    reshard_all(model)
+    return float(tot.item()) / (args.calib_batches * dist.get_world_size())
 
 
 def reshard_all(model):
@@ -311,13 +348,19 @@ def grad_mean(sel, model, data, nb, offset=0, lf=None):
 
 
 def parse_method(spec, args):
-    """'name' or 'name:KxB' (suffix 's': rescore the same B batches in every round)."""
-    name, _, cfg = spec.partition(":")
-    K, B, shared = args.rounds, args.batches, args.shared_batches
-    if cfg:
-        shared = cfg.endswith("s")
-        K, B = (int(x) for x in cfg.rstrip("s").split("x"))
-    return name, K, B, shared
+    """'name[:KxB[s]][:k<kappa>][:r<rho>]'; suffix 's' rescores the same B batches in every round,
+    k and r override --kappa and --rho for this method."""
+    name, *opts = spec.split(":")
+    cfg = {"K": args.rounds, "B": args.batches, "shared": args.shared_batches, "kappa": args.kappa, "rho": args.rho}
+    for o in opts:
+        if o[0] == "k":
+            cfg["kappa"] = float(o[1:])
+        elif o[0] == "r":
+            cfg["rho"] = float(o[1:])
+        else:
+            cfg["shared"] = o.endswith("s")
+            cfg["K"], cfg["B"] = (int(x) for x in o.rstrip("s").split("x"))
+    return name, cfg
 
 
 @torch.no_grad()
@@ -339,7 +382,8 @@ def adam_vbar(model, opt, sel=None):
 
 def run_method(sel, model, data, method, rate, args, offset=0, vbar=None):
     spec = method
-    method, K, B, shared = parse_method(spec, args)
+    method, cfg = parse_method(spec, args)
+    K, B, shared = cfg["K"], cfg["B"], cfg["shared"]
     for s in sel.shards:
         s.keep.fill_(True)
     sel.restore()
@@ -354,16 +398,18 @@ def run_method(sel, model, data, method, rate, args, offset=0, vbar=None):
         batches = [[data.batch("score", offset + (k if not shared else 0) * B + j, dist.get_rank(),
                                args.micro_batch) for j in range(B)] for k in range(K)]
         with scoring_kernels():
-            rounds = sel.run(scoring_loss(model, method), batches, rate, args.kappa, "H" if method == "dacp-h" else "G",
-                             args.eta, sync, rho=args.rho if method == "dacp-g-rho" else 0.0)
-        extra = {"K": K, "B": B, "shared": shared, "kappa": args.kappa}
+            rounds = sel.run(scoring_loss(model, method), batches, rate, cfg["kappa"], "H" if method == "dacp-h" else "G",
+                             args.eta, sync, rho=cfg["rho"] if method == "dacp-g-rho" else 0.0)
+        extra = {"K": K, "B": B, "shared": shared, "kappa": cfg["kappa"]}
         if method == "dacp-g-rho":
-            extra["rho"] = args.rho
+            extra["rho"] = cfg["rho"]
     else:
         target = int(math.floor(rate * sel.n_total))
         st = RoundStats(round=1, target_deleted=target)
         if method == "excp":
             scores = [s.d.abs() for s in sel.shards]
+        elif method == "excp-layer":  # magnitude, the same deletion rate in every tensor
+            scores = sel.excp_layer_scores(rate)
         elif method == "excp-official":
             assert vbar is not None, "excp-official needs the Adam second moments (train here or vbar.json)"
             scores, extra = sel.excp_official_scores([vbar[s.name] for s in sel.shards], target)
@@ -378,6 +424,8 @@ def run_method(sel, model, data, method, rate, args, offset=0, vbar=None):
     sec = time.perf_counter() - t0
     peak = max_over_ranks(torch.cuda.max_memory_allocated())
     loss = heldout(model, data, args)
+    if args.calib_batches:
+        extra["calib_loss"] = calib_loss(model, data, args)
     fp = sel.fingerprint()
     return {"method": spec, "rule": method, **extra, "rate": rate, "selection_seconds": sec, "heldout_loss": loss,
             "collectives": sel.comm.calls - calls0, "collective_seconds_rank0": sel.comm.seconds - csec0,
@@ -505,6 +553,8 @@ def main():
     ap.add_argument("--model", required=True, help="HF directory of the pretrained model (also the reference b)")
     ap.add_argument("--checkpoint", help="HF directory of the checkpoint theta; default: fine-tune from --model")
     ap.add_argument("--tokens", required=True, help="uint32 token file (prepare_tokens.py)")
+    ap.add_argument("--heldout-tokens", help="separate uint32 held-out file (e.g. the validation split); "
+                                             "with --eval-batches 0 it is evaluated in full")
     ap.add_argument("--seq-len", type=int, default=2048)
     ap.add_argument("--micro-batch", type=int, default=1, help="sequences per rank per step")
     ap.add_argument("--train-steps", type=int, default=0)
@@ -514,7 +564,9 @@ def main():
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--rates", default="0.9")
     ap.add_argument("--methods", default="dacp-g,excp,inshrinkerator",
-                    help="dacp-g, dacp-h, excp, inshrinkerator; 'none' (lossless) in long runs")
+                    help="dacp-g, dacp-h, dacp-g-rho, excp (global |d|), excp-layer (|d|, one rate per tensor), "
+                         "excp-official (official per-tensor rule, count matched), inshrinkerator; "
+                         "'none' (lossless) in long runs")
     ap.add_argument("--rounds", type=int, default=16)
     ap.add_argument("--batches", type=int, default=16, help="model-group steps per round (per replica)")
     ap.add_argument("--shared-batches", action="store_true", help="rescore the same batches in every round")
@@ -522,6 +574,8 @@ def main():
     ap.add_argument("--eta", type=float, default=0.1)
     ap.add_argument("--rho", type=float, default=4.0, help="weight of the magnitude term of dacp-g-rho")
     ap.add_argument("--score-offset", type=int, default=0, help="first scoring batch (a scoring repetition)")
+    ap.add_argument("--calib-batches", type=int, default=0,
+                    help="also report the loss on this many calibration batches (training side) per result")
     ap.add_argument("--eval-batches", type=int, default=16, help="held-out steps (each rank evaluates micro-batch sequences)")
     ap.add_argument("--shard", choices=("full", "hybrid"), default="full")
     ap.add_argument("--model-group", type=int, default=0, help="GPUs per model group for --shard hybrid (default: one node)")
@@ -564,7 +618,7 @@ def main():
     t_start = time.perf_counter()
     model, count_group, replica_group, tie = build(args)
     REPLICA_GROUP = replica_group
-    data = Tokens(args.tokens, args.seq_len)
+    data = Tokens(args.tokens, args.seq_len, args.heldout_tokens)
     rec = {"args": vars(args), "world": dist.get_world_size(), "gpu": torch.cuda.get_device_name(),
            "torch": torch.__version__, "build_seconds": time.perf_counter() - t_start}
     log("built", rec["world"], "ranks;", rec["gpu"])
@@ -589,6 +643,8 @@ def sweep(model, data, args, count_group, replica_group, tie, rec):
     if args.save_theta:
         save_theta(model, args.save_theta)
     rec["loss_theta"] = heldout(model, data, args)
+    if args.calib_batches:
+        rec["calib_loss_theta"] = calib_loss(model, data, args)
     vbar = None
     if opt is not None:
         vbar = adam_vbar(model, opt)
