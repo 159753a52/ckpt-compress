@@ -491,7 +491,8 @@ def write_ckpt(sel, model, out_dir, compressed):
 
 
 def make_selector(model, args, count_group, replica_group, tie):
-    ref_reader = SafeReader(args.model)
+    # "previous": the first failure is restored against the checkpoint the trajectory started from
+    ref_reader = SafeReader((args.checkpoint or args.model) if args.reference == "previous" else args.model)
 
     def ref_block(name, slices):
         key = resolve(ref_reader, name, tie if name.endswith("lm_head.weight") else None)
@@ -539,7 +540,7 @@ def long_run(model, data, args, count_group, replica_group, tie, rec):
             return time.perf_counter() - t0
 
         traj["eval"].append((0, heldout(model, data, args)))
-        _, traj["train"] = train(model, data, args.train_steps, args, tag=method, opt=opt, hook=hook)
+        traj["train"] = train(model, data, args.train_steps, args, tag=method, opt=opt, hook=hook)[1]
         rec["trajectories"].append(traj)
         if dist.get_rank() == 0:
             Path(args.out).write_text(json.dumps(rec, indent=1))
@@ -550,7 +551,8 @@ def long_run(model, data, args, count_group, replica_group, tie, rec):
 def main():
     global args_global, REPLICA_GROUP
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", required=True, help="HF directory of the pretrained model (also the reference b)")
+    ap.add_argument("--model", required=True, help="HF directory of the pretrained model (also the reference b, except "
+                                                  "for --reference previous)")
     ap.add_argument("--checkpoint", help="HF directory of the checkpoint theta; default: fine-tune from --model")
     ap.add_argument("--tokens", required=True, help="uint32 token file (prepare_tokens.py)")
     ap.add_argument("--heldout-tokens", help="separate uint32 held-out file (e.g. the validation split); "
