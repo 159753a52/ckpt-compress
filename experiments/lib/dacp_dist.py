@@ -330,9 +330,75 @@ class DACPSelector:
         dist.all_reduce(t, group=self.comm.count_group)
         return float(t.item())
 
+    # ---------------------------------------------------------------- official ExCP rule
+    @torch.no_grad()
+    def medians(self, values: Sequence[torch.Tensor]) -> list[float]:
+        """Lower median (torch.median) of each parameter's non-negative values over the count group,
+        by bisection over float32 bit patterns with one vector all-reduce per step."""
+        bits = [v.float().clamp_min(0).contiguous().view(torch.int32) for v in values]
+        need = [(math.prod(s.gshape) - 1) // 2 + 1 for s in self.shards]
+        lo, hi = [-1] * len(bits), [INF_BITS] * len(bits)
+        while any(h - l > 1 for l, h in zip(lo, hi)):
+            mid = [(l + h) // 2 for l, h in zip(lo, hi)]
+            cnt = self.comm.sum_vec([int((b <= m).sum()) for b, m in zip(bits, mid)], self.device)
+            for i, (c, m) in enumerate(zip(cnt, mid)):
+                if hi[i] - lo[i] > 1:
+                    if c >= need[i]:
+                        hi[i] = m
+                    else:
+                        lo[i] = m
+        return [float(torch.tensor(h, dtype=torch.int32).view(torch.float32)) for h in hi]
+
+    @torch.no_grad()
+    def excp_official_scores(self, vbar: Sequence[float], target: int, cap: float = 2.5,
+                             native_alpha: float = 5e-5) -> tuple[list[torch.Tensor], dict]:
+        """Scores of the official ExCP weight rule (compress_pythia.py): per tensor t it deletes
+        |d| <= median_t(|d|) * min(cap, alpha / sqrt(mean_t(exp_avg_sq))). alpha is bisected so that
+        the rule deletes at least ``target`` entries; the scores |d| / (median_t * factor_t(alpha))
+        then delete exactly ``target`` through the common global threshold. Beyond the reach of the
+        cap the factor is left uncapped, i.e. scores |d| * sqrt(mean_t v) / median_t."""
+        med = self.medians([s.d.abs() for s in self.shards])
+
+        def factors(alpha):
+            return [min(cap, alpha / math.sqrt(v)) if v > 0 else cap for v in vbar]
+
+        def count(alpha):
+            f = factors(alpha)
+            return self.comm.sum_int(sum(int((s.d.abs() <= m * fi).sum())
+                                         for s, m, fi in zip(self.shards, med, f)), self.device)
+
+        reach = count(float("inf"))
+        info = {"medians_zero": sum(m == 0 for m in med), "capped_reach": reach / self.n_total,
+                "native_alpha": native_alpha, "native_rate": count(native_alpha) / self.n_total}
+        if target <= reach:
+            lo, hi = math.log(1e-12), math.log(1e3)
+            if count(math.exp(lo)) >= target:
+                hi = lo
+            for _ in range(80):
+                mid = 0.5 * (lo + hi)
+                if count(math.exp(mid)) >= target:
+                    hi = mid
+                else:
+                    lo = mid
+            alpha = math.exp(hi)
+            den = [m * fi for m, fi in zip(med, factors(alpha))]
+            info.update(alpha=alpha, uncapped=False, cap_active=sum(fi == cap for fi in factors(alpha)))
+        else:
+            den = [m / math.sqrt(v) if v > 0 else m for m, v in zip(med, vbar)]
+            info.update(alpha=None, uncapped=True)
+        scores = []
+        for s, dn in zip(self.shards, den):
+            a = s.d.abs()
+            if dn > 0:
+                scores.append(a / dn)
+            else:
+                scores.append(torch.where(a == 0, torch.zeros_like(a), torch.full_like(a, float("inf"))))
+        return scores, info
+
     # ---------------------------------------------------------------- driver
     def run(self, loss_fn, batches_per_round: Sequence[Sequence[object]], rate: float, kappa: float,
-            variant: str = "G", eta: float = 0.1, sync: Callable[[], None] = lambda: None) -> list[RoundStats]:
+            variant: str = "G", eta: float = 0.1, sync: Callable[[], None] = lambda: None,
+            rho: float = 0.0) -> list[RoundStats]:
         K = len(batches_per_round)
         out = []
         for k in range(1, K + 1):
@@ -349,6 +415,12 @@ class DACPSelector:
             st.scoring_seconds = time.perf_counter() - t0
             t0 = time.perf_counter()
             sc = self.scores(nb, kappa)
+            if rho > 0:
+                # magnitude term of DACP-G_rho: rho * gamma * d^2, gamma = sum of scores / sum of d^2 over survivors
+                num = self.comm_sum_float(sum(float(x[s.keep].double().sum()) for x, s in zip(sc, self.shards)))
+                den = self.comm_sum_float(sum(float(s.d[s.keep].double().square().sum()) for s in self.shards))
+                gamma = num / den if den > 0 else 0.0
+                sc = [x + (rho * gamma) * s.d * s.d for x, s in zip(sc, self.shards)]
             mean_attr = [s.u / nb for s in self.shards]
             self.select(sc, st.target_deleted, st, mean_attr)
             sync()

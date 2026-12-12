@@ -173,7 +173,8 @@ def build(args):
     init_buffers(model)
     tie = None
     if getattr(cfg, "tie_word_embeddings", False):
-        tie = next(n for n, _ in model.named_parameters() if "embed" in n and n.endswith("weight"))
+        tie = next(n for n, _ in model.named_parameters()
+                   if ("embed" in n or n.endswith("wte.weight")) and n.endswith("weight"))
     load_local(model, args.checkpoint or args.model, tie)
     return model, count_group, replica_group, tie
 
@@ -309,7 +310,36 @@ def grad_mean(sel, model, data, nb, offset=0, lf=None):
     return [a / (nb * r) for a in acc]
 
 
-def run_method(sel, model, data, method, rate, args, offset=0):
+def parse_method(spec, args):
+    """'name' or 'name:KxB' (suffix 's': rescore the same B batches in every round)."""
+    name, _, cfg = spec.partition(":")
+    K, B, shared = args.rounds, args.batches, args.shared_batches
+    if cfg:
+        shared = cfg.endswith("s")
+        K, B = (int(x) for x in cfg.rstrip("s").split("x"))
+    return name, K, B, shared
+
+
+@torch.no_grad()
+def adam_vbar(model, opt, sel=None):
+    """Mean Adam second moment of every eligible parameter (the per-tensor statistic of ExCP)."""
+    from experiments.lib.dacp_dist import default_eligible
+    names, sums, nums = [], [], []
+    for n, p in model.named_parameters():
+        if not default_eligible(n, p):
+            continue
+        v = opt.state.get(p, {}).get("exp_avg_sq")
+        names.append(n)
+        sums.append(float(local(v).double().sum()) if v is not None else 0.0)
+        nums.append(p.numel())
+    t = torch.tensor(sums, dtype=torch.float64, device="cuda")
+    dist.all_reduce(t)
+    return {n: float(x) / k for n, x, k in zip(names, t.tolist(), nums)}
+
+
+def run_method(sel, model, data, method, rate, args, offset=0, vbar=None):
+    spec = method
+    method, K, B, shared = parse_method(spec, args)
     for s in sel.shards:
         s.keep.fill_(True)
     sel.restore()
@@ -319,19 +349,25 @@ def run_method(sel, model, data, method, rate, args, offset=0):
     torch.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
     rounds = []
-    if method in ("dacp-g", "dacp-h"):
-        K, B = args.rounds, args.batches
-        batches = [[data.batch("score", offset + (k if not args.shared_batches else 0) * B + j, dist.get_rank(),
+    extra = {}
+    if method in ("dacp-g", "dacp-h", "dacp-g-rho"):
+        batches = [[data.batch("score", offset + (k if not shared else 0) * B + j, dist.get_rank(),
                                args.micro_batch) for j in range(B)] for k in range(K)]
         with scoring_kernels():
             rounds = sel.run(scoring_loss(model, method), batches, rate, args.kappa, "H" if method == "dacp-h" else "G",
-                             args.eta, sync)
+                             args.eta, sync, rho=args.rho if method == "dacp-g-rho" else 0.0)
+        extra = {"K": K, "B": B, "shared": shared, "kappa": args.kappa}
+        if method == "dacp-g-rho":
+            extra["rho"] = args.rho
     else:
         target = int(math.floor(rate * sel.n_total))
         st = RoundStats(round=1, target_deleted=target)
         if method == "excp":
             scores = [s.d.abs() for s in sel.shards]
-        else:  # inshrinkerator: |mean gradient * weight| on eight scoring batches
+        elif method == "excp-official":
+            assert vbar is not None, "excp-official needs the Adam second moments (train here or vbar.json)"
+            scores, extra = sel.excp_official_scores([vbar[s.name] for s in sel.shards], target)
+        elif method == "inshrinkerator":  # |mean gradient * weight| on eight scoring batches
             with scoring_kernels():
                 gm = grad_mean(sel, model, data, 8, offset, scoring_loss(model, method))
             scores = [(g * (s.b.float() + s.d)).abs() for g, s in zip(gm, sel.shards)]
@@ -343,7 +379,7 @@ def run_method(sel, model, data, method, rate, args, offset=0):
     peak = max_over_ranks(torch.cuda.max_memory_allocated())
     loss = heldout(model, data, args)
     fp = sel.fingerprint()
-    return {"method": method, "rate": rate, "selection_seconds": sec, "heldout_loss": loss,
+    return {"method": spec, "rule": method, **extra, "rate": rate, "selection_seconds": sec, "heldout_loss": loss,
             "collectives": sel.comm.calls - calls0, "collective_seconds_rank0": sel.comm.seconds - csec0,
             "peak_memory_bytes": peak, "fingerprint": fp,
             "rounds": [r.__dict__ for r in rounds]}
@@ -438,7 +474,8 @@ def long_run(model, data, args, count_group, replica_group, tie, rec):
             if step in failures and method != "none":
                 before = heldout(model, data, args)
                 sel.refresh()
-                r = run_method(sel, model, data, method, rate, args, offset=100_000 * step)
+                r = run_method(sel, model, data, method, rate, args, offset=100_000 * step,
+                               vbar=adam_vbar(model, opt, sel) if method.startswith("excp-official") else None)
                 r.update(step=step, loss_before=before, damage_millinats=1000 * (r["heldout_loss"] - before))
                 if args.write_dir:
                     r["bytes_compressed"], r["write_seconds_compressed"] = write_ckpt(sel, model, args.write_dir, True)
@@ -483,6 +520,8 @@ def main():
     ap.add_argument("--shared-batches", action="store_true", help="rescore the same batches in every round")
     ap.add_argument("--kappa", type=float, default=1.0)
     ap.add_argument("--eta", type=float, default=0.1)
+    ap.add_argument("--rho", type=float, default=4.0, help="weight of the magnitude term of dacp-g-rho")
+    ap.add_argument("--score-offset", type=int, default=0, help="first scoring batch (a scoring repetition)")
     ap.add_argument("--eval-batches", type=int, default=16, help="held-out steps (each rank evaluates micro-batch sequences)")
     ap.add_argument("--shard", choices=("full", "hybrid"), default="full")
     ap.add_argument("--model-group", type=int, default=0, help="GPUs per model group for --shard hybrid (default: one node)")
@@ -550,11 +589,17 @@ def sweep(model, data, args, count_group, replica_group, tie, rec):
     if args.save_theta:
         save_theta(model, args.save_theta)
     rec["loss_theta"] = heldout(model, data, args)
+    vbar = None
+    if opt is not None:
+        vbar = adam_vbar(model, opt)
+        if args.save_theta and dist.get_rank() == 0:
+            (Path(args.save_theta) / "vbar.json").write_text(json.dumps(vbar))
+    elif args.checkpoint and (Path(args.checkpoint) / "vbar.json").exists():
+        vbar = json.loads((Path(args.checkpoint) / "vbar.json").read_text())
     if opt is not None and args.drop_optimizer:
         del opt
         opt = None
         torch.cuda.empty_cache()
-
     t0 = time.perf_counter()
     sel = make_selector(model, args, count_group, replica_group, tie)
     rec["selector_init_seconds"] = time.perf_counter() - t0
@@ -568,7 +613,7 @@ def sweep(model, data, args, count_group, replica_group, tie, rec):
     rec["results"] = []
     for rate in [float(x) for x in args.rates.split(",")]:
         for method in args.methods.split(","):
-            r = run_method(sel, model, data, method, rate, args)
+            r = run_method(sel, model, data, method, rate, args, offset=args.score_offset, vbar=vbar)
             r["damage_millinats"] = 1000 * (r["heldout_loss"] - rec["loss_theta"])
             log(f"{method} @ {rate:.2%}: damage {r['damage_millinats']:.1f} mnat, "
                 f"{r['selection_seconds']:.1f} s, {r['collectives']} collectives")

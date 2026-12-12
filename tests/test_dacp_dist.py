@@ -24,7 +24,7 @@ import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from experiments.lib.dacp_dist import Comm, DACPSelector  # noqa: E402
+from experiments.lib.dacp_dist import Comm, DACPSelector, RoundStats  # noqa: E402
 
 V, D, L, T = 97, 32, 3, 16
 MB, K, B, RATE, KAPPA = 2, 4, 3, 0.9, 1.0
@@ -80,13 +80,40 @@ def loss_fn(model):
     return f
 
 
+def vbar_of(sel):
+    """Fixed per-tensor Adam second moments for the official ExCP rule."""
+    return [1e-9 * (1 + 3 * s.order) for s in sel.shards]
+
+
+def select_excp(sel, rate):
+    target = int(rate * sel.n_total)
+    scores, info = sel.excp_official_scores(vbar_of(sel), target)
+    sel.select(scores, target, RoundStats(round=1, target_deleted=target))
+    return info
+
+
+def apply(sel, model, batches, variant):
+    """variant: G, H, G-rho (magnitude term), or excp@rate (official ExCP rule)."""
+    if variant.startswith("excp@"):
+        info = select_excp(sel, float(variant[5:]))
+        return {"uncapped": info["uncapped"], "medians": sel.medians([s.d.abs() for s in sel.shards])}
+    if variant == "G-rho":
+        sel.run(loss_fn(model), batches, RATE, KAPPA, "G", rho=2.0)
+    else:
+        sel.run(loss_fn(model), batches, RATE, KAPPA, variant)
+    return {}
+
+
 def serial(variant, world, replicas=1):
     """Single-device selection; with replicas, each replica's model-group batch is one scoring batch."""
     model, ref = build()
     sel = DACPSelector(model, ref, Comm(local_only=True))
     rows = world // replicas * MB
     batches = [[x[r * rows:(r + 1) * rows] for x in rnd for r in range(replicas)] for rnd in global_batches(world)]
-    sel.run(loss_fn(model), batches, RATE, KAPPA, variant)
+    info = apply(sel, model, batches, variant)
+    if "medians" in info:  # the bisected medians are torch.median of |d| (float32)
+        want = [float(s.d.abs().float().median()) for s in sel.shards]
+        assert info["medians"] == want, (info["medians"], want)
     return sel.fingerprint()
 
 
@@ -107,10 +134,10 @@ def worker(rank, world, init_file, variant, out, replicas=1):
     fully_shard(model, mesh=mesh)
     sel = DACPSelector(model, ref, comm)
     batches = [[x[rank * MB:(rank + 1) * MB] for x in rnd] for rnd in global_batches(world)]
-    stats = sel.run(loss_fn(model), batches, RATE, KAPPA, variant)
+    apply(sel, model, batches, variant)
     fp = sel.fingerprint()
     if rank == 0:
-        out.put((fp, [(s.collectives, s.tie_steps) for s in stats]))
+        out.put((fp, sel.comm.calls))
     dist.destroy_process_group()
 
 
@@ -133,7 +160,7 @@ def check(variant):
         ref = serial(variant, world, replicas)
         got, calls = sharded(variant, world, replicas)
         print(variant, f"{world} ranks, {replicas} replica(s)", ref == got, got,
-              "(collectives, tie steps) per round:", calls, flush=True)
+              "count collectives:", calls, flush=True)
         assert ref == got, (variant, world, replicas, ref, got)
 
 
@@ -145,7 +172,16 @@ def test_dacp_h():
     check("H")
 
 
+def test_dacp_g_rho():
+    check("G-rho")
+
+
+def test_excp_official():
+    check("excp@0.5")   # within the reach of the 2.5 x median cap
+    check("excp@0.95")  # beyond it: uncapped per-tensor rule
+
+
 if __name__ == "__main__":
-    check("G")
-    check("H")
+    for v in sys.argv[1:] or ["G", "H", "G-rho", "excp@0.5", "excp@0.95"]:
+        check(v)
     print("PASS")
