@@ -1,13 +1,14 @@
 #!/bin/bash
 # Long-run rehearsal of E5 on one A30: Pythia-410M continued pre-training on FineWeb-Edu,
 # 10k updates of 8 x 1024 tokens, failures at steps 2k/4k/6k/8k restored from a checkpoint at
-# 90% deletion whose reference is the previous checkpoint (one scoring round of 8 batches,
-# kappa 3), deterministic kernels, one trajectory per method.
-#   a30_longrun.sh METHOD [extra run_dacp_dist args]   METHOD: none dacp-g excp excp-official dacp-h inshrinkerator
+# 90% deletion whose reference is the previous checkpoint, deterministic kernels, one trajectory
+# per method. A method without a K x B spec scores in one round of 8 batches with kappa 3.
+#   a30_longrun.sh METHODS [extra run_dacp_dist args]   e.g. none | dacp-g:16x16:k1 | excp,excp-official
 set -e
 cd /lihongliang/fangzl/dacp-dist
 PY=/lihongliang/zm/miniconda3/envs/fangzl/bin/python
 m=$1; shift
+name=$(echo "$m" | tr ':,' '__')
 OUT=${OUT:-results/longrun}
 mkdir -p "$OUT"
 export CUBLAS_WORKSPACE_CONFIG=:4096:8 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
@@ -17,4 +18,4 @@ $PY -m torch.distributed.run ${LAUNCH:---standalone --nproc-per-node 1} experime
   --seq-len 1024 --micro-batch 8 --act-ckpt --param-dtype bf16-autocast --ref-dtype fp32 --lr 1e-5 --warmup 50 \
   --deterministic --train-steps "${STEPS:-10000}" --failures "${FAILURES:-2000,4000,6000,8000}" --reference previous \
   --rates "${RATE:-0.9}" --methods "$m" --rounds 1 --batches 8 --kappa 3 \
-  --eval-every "${EVAL_EVERY:-250}" --eval-batches 16 --log-every 50 "$@" --out "$OUT/longrun_$m.json"
+  --eval-every "${EVAL_EVERY:-250}" --eval-batches 16 --log-every 50 "$@" --out "$OUT/longrun_$name.json"
