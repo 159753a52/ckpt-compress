@@ -19,6 +19,7 @@ The result equals the single-device selection on the same global batches.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import math
 import time
@@ -59,6 +60,28 @@ def default_eligible(name: str, p: torch.Tensor) -> bool:
     in_layers = any(x in ("layers", "h", "layer", "blocks") for x in parts)
     excluded = any(x in name for x in ("embed", "wte", "wpe", "lm_head", "embed_out", "norm", "ln_"))
     return in_layers and not excluded
+
+
+@contextmanager
+def no_dropout(model: torch.nn.Module):
+    """Disable dropout during scoring without clearing train() on gradient-checkpointing
+    parents, so HuggingFace --act-ckpt stays active."""
+    turned_eval = []
+    saved_p = []
+    for m in model.modules():
+        if isinstance(m, torch.nn.Dropout) and m.p != 0.0:
+            saved_p.append((m, m.p))
+            m.p = 0.0
+        if m.training and not getattr(m, "gradient_checkpointing", False):
+            m.eval()
+            turned_eval.append(m)
+    try:
+        yield
+    finally:
+        for m, p in saved_p:
+            m.p = p
+        for m in turned_eval:
+            m.train()
 
 
 @dataclass
@@ -213,37 +236,55 @@ class DACPSelector:
 
     def score_round(self, loss_fn: Callable[[object], torch.Tensor], batches: Iterable[object],
                     variant: str = "G", eta: float = 0.1,
-                    plan: Optional[list[torch.Tensor]] = None) -> int:
+                    plan: Optional[list[torch.Tensor]] = None,
+                    h_scale: float = 1.0) -> int:
         """Accumulate u, v over the batches at the current (partially restored) model. For H, the
-        HVP runs along the surviving residual, or along plan*d if a tentative deletion set is given."""
+        HVP runs along h_scale * d_S (or h_scale * d_E if a tentative/pool mask is given).
+        At eta == -0.5 the first gradient cancels identically (c = -d * g(theta - 0.5*h_scale*d_dir)),
+        saving one backward pass per batch."""
         for s in self.shards:
             s.u = torch.zeros_like(s.d)
             s.v = torch.zeros_like(s.d)
         n = 0
-        for batch in batches:
-            self.model.zero_grad(set_to_none=True)
-            loss_fn(batch).backward()
-            grads = self._local_grads()
-            with torch.no_grad():
-                cs = [-g * s.d for g, s in zip(grads, self.shards)]
-            if variant == "H":
-                # finite-difference HVP along the surviving residual d_S (or the planned deletions
-                # d_E): H d_S ~ (g(theta + eta d_S) - g) / eta
-                self.restore(perturb=eta, along=plan)
-                self.model.zero_grad(set_to_none=True)
-                loss_fn(batch).backward()
-                grads2 = self._local_grads()
-                self.restore()
-                with torch.no_grad():
-                    for c, g, g2, s in zip(cs, grads, grads2, self.shards):
-                        c.add_(0.5 * s.d * (g2 - g) / eta)
-                del grads2
-            with torch.no_grad():
-                for c, s in zip(cs, self.shards):
-                    s.u.add_(c)
-                    s.v.add_(c * c)
-            del grads, cs
-            n += 1
+        midpoint_only = (variant == "H" and eta == -0.5)
+        with no_dropout(self.model):
+            if midpoint_only:
+                self.restore(perturb=eta * h_scale, along=plan)
+            try:
+                for batch in batches:
+                    if midpoint_only:
+                        self.model.zero_grad(set_to_none=True)
+                        loss_fn(batch).backward()
+                        grads = self._local_grads()
+                        with torch.no_grad():
+                            cs = [-g * s.d for g, s in zip(grads, self.shards)]
+                    else:
+                        self.model.zero_grad(set_to_none=True)
+                        loss_fn(batch).backward()
+                        grads = self._local_grads()
+                        with torch.no_grad():
+                            cs = [-g * s.d for g, s in zip(grads, self.shards)]
+                        if variant == "H":
+                            # finite-difference HVP along v = h_scale * d_S (or h_scale * d_E):
+                            # H v ~ (g(theta + eta v) - g) / eta
+                            self.restore(perturb=eta * h_scale, along=plan)
+                            self.model.zero_grad(set_to_none=True)
+                            loss_fn(batch).backward()
+                            grads2 = self._local_grads()
+                            self.restore()
+                            with torch.no_grad():
+                                for c, g, g2, s in zip(cs, grads, grads2, self.shards):
+                                    c.add_(0.5 * s.d * (g2 - g) / eta)
+                            del grads2
+                    with torch.no_grad():
+                        for c, s in zip(cs, self.shards):
+                            s.u.add_(c)
+                            s.v.add_(c * c)
+                    del grads, cs
+                    n += 1
+            finally:
+                if midpoint_only:
+                    self.restore()
         self.model.zero_grad(set_to_none=True)
         # per-batch attributions of every replica enter u, v: two weight-sized all-reduces
         with torch.no_grad():
@@ -266,7 +307,8 @@ class DACPSelector:
     # ---------------------------------------------------------------- selection
     @torch.no_grad()
     def select(self, scores: list[torch.Tensor], target_deleted: int, stats: RoundStats,
-               mean_attr: Optional[list[torch.Tensor]] = None) -> None:
+               mean_attr: Optional[list[torch.Tensor]] = None,
+               restrict: Optional[list[torch.Tensor]] = None) -> None:
         """Delete survivors in ascending score order until target_deleted entries are deleted overall."""
         calls0 = self.comm.calls
         already = self.deleted()
@@ -274,9 +316,10 @@ class DACPSelector:
         if need <= 0:
             return
         bits = []
-        for sc, s in zip(scores, self.shards):
-            x = sc.float().clamp_min(0).nan_to_num(nan=float("inf"), posinf=float("inf")).view(torch.int32)
-            bits.append(torch.where(s.keep, x, torch.full_like(x, torch.iinfo(torch.int32).max)))
+        for i, (sc, s) in enumerate(zip(scores, self.shards)):
+            x = (sc.float().clamp_min(0) + 0.0).nan_to_num(nan=float("inf"), posinf=float("inf")).contiguous().view(torch.int32)
+            avail = s.keep if restrict is None else (s.keep & restrict[i])
+            bits.append(torch.where(avail, x, torch.full_like(x, torch.iinfo(torch.int32).max)))
 
         def count_le(t: int) -> int:
             return self.comm.sum_int(sum(int((b <= t).sum()) for b in bits), self.device)
@@ -362,7 +405,7 @@ class DACPSelector:
     def order_stats(self, values: Sequence[torch.Tensor], need: Sequence[int]) -> list[float]:
         """need[t]-th smallest of each parameter's non-negative values over the count group,
         by bisection over float32 bit patterns with one vector all-reduce per step."""
-        bits = [v.float().clamp_min(0).contiguous().view(torch.int32) for v in values]
+        bits = [(v.float().clamp_min(0) + 0.0).contiguous().view(torch.int32) for v in values]
         lo, hi = [-1] * len(bits), [INF_BITS] * len(bits)
         while any(h - l > 1 for l, h in zip(lo, hi)):
             mid = [(l + h) // 2 for l, h in zip(lo, hi)]
@@ -440,18 +483,37 @@ class DACPSelector:
             st.restore_seconds = time.perf_counter() - t0
             t0 = time.perf_counter()
             plan = None
-            if variant == "H" and h_dir == "plan":
+            restrict = None
+            h_scale = 1.0
+            if variant == "H" and h_dir == "mf":
+                already = self.deleted()
+                survivors = self.n_total - already
+                h_scale = (st.target_deleted - already) / max(survivors, 1)
+            elif variant == "H" and (h_dir == "plan" or h_dir.startswith("pool")):
                 n0 = self.score_round(loss_fn, batches_per_round[k - 1], "G")
                 sc0 = self.scores(n0, kappa)
                 keep0 = [s.keep.clone() for s in self.shards]
-                tentative = RoundStats(round=k, target_deleted=st.target_deleted)
-                self.select(sc0, st.target_deleted, tentative)
+                if h_dir == "plan":
+                    cand_target = st.target_deleted
+                else:
+                    tag = h_dir[4:]
+                    mf_pool = tag.endswith("m")
+                    beta = float(tag.rstrip("m") or "2")
+                    already = self.deleted()
+                    m_k = st.target_deleted - already
+                    cand_target = min(self.n_total, already + int(math.ceil(beta * m_k)))
+                    if mf_pool:
+                        h_scale = m_k / max(cand_target - already, 1)
+                tentative = RoundStats(round=k, target_deleted=cand_target)
+                self.select(sc0, cand_target, tentative)
                 plan = [k0 & ~s.keep for k0, s in zip(keep0, self.shards)]
+                if h_dir.startswith("pool"):
+                    restrict = plan
                 for k0, s in zip(keep0, self.shards):
                     s.keep.copy_(k0)
                 st.collectives += tentative.collectives
                 del sc0, keep0
-            nb = self.score_round(loss_fn, batches_per_round[k - 1], variant, eta, plan)
+            nb = self.score_round(loss_fn, batches_per_round[k - 1], variant, eta, plan, h_scale=h_scale)
             del plan
             sync()
             st.scoring_seconds = time.perf_counter() - t0
@@ -464,10 +526,10 @@ class DACPSelector:
                 gamma = num / den if den > 0 else 0.0
                 sc = [x + (rho * gamma) * s.d * s.d for x, s in zip(sc, self.shards)]
             mean_attr = [s.u / nb for s in self.shards]
-            self.select(sc, st.target_deleted, st, mean_attr)
+            self.select(sc, st.target_deleted, st, mean_attr, restrict=restrict)
             sync()
             st.selection_seconds = time.perf_counter() - t0
-            del sc, mean_attr
+            del sc, mean_attr, restrict
             out.append(st)
         self.restore()
         return out

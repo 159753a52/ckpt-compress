@@ -106,6 +106,12 @@ def apply(sel, model, batches, variant):
         sel.run(loss_fn(model), batches, RATE, KAPPA, "G", rho=2.0)
     elif variant == "H-plan":
         sel.run(loss_fn(model), batches, RATE, KAPPA, "H", h_dir="plan")
+    elif variant == "H-mf":
+        sel.run(loss_fn(model), batches, RATE, KAPPA, "H", eta=-0.5, h_dir="mf")
+    elif variant == "H-pool2":
+        sel.run(loss_fn(model), batches, RATE, KAPPA, "H", eta=-0.5, h_dir="pool2")
+    elif variant == "H-pool2m":
+        sel.run(loss_fn(model), batches, RATE, KAPPA, "H", eta=-0.5, h_dir="pool2m")
     else:
         sel.run(loss_fn(model), batches, RATE, KAPPA, variant)
     return {}
@@ -190,6 +196,40 @@ def test_dacp_h_plan():
     check("H-plan")
 
 
+def test_dacp_h_mf():
+    check("H-mf")
+
+
+def test_dacp_h_pool():
+    check("H-pool2")
+    check("H-pool2m")
+
+
+def test_no_dropout_and_midpoint():
+    """no_dropout disables nn.Dropout without clearing train() on gradient_checkpointing parents,
+    and fast eta=-0.5 midpoint agrees with the explicit two-pass formula."""
+    from experiments.lib.dacp_dist import no_dropout
+    m = Tiny().double()
+    m.drop = nn.Dropout(0.5)
+    m.gradient_checkpointing = True
+    m.train()
+    with no_dropout(m):
+        assert m.training is True
+        assert m.drop.training is False and m.drop.p == 0.0
+        assert m.layers[0].training is False
+    assert m.training is True and m.drop.training is True and m.drop.p == 0.5 and m.layers[0].training is True
+    # Verify eta=-0.5 midpoint matches explicit two-pass formula in double precision
+    model, ref = build()
+    batches = global_batches(1)[0]
+    sel1 = DACPSelector(model, ref, Comm(local_only=True))
+    sel1.score_round(loss_fn(model), batches, "H", eta=-0.5)
+    u_fast = [s.u.clone() for s in sel1.shards]
+    sel2 = DACPSelector(model, ref, Comm(local_only=True))
+    sel2.score_round(loss_fn(model), batches, "H", eta=-0.5 + 1e-9)
+    for a, b in zip(u_fast, [s.u for s in sel2.shards]):
+        assert torch.allclose(a, b, rtol=1e-5, atol=1e-6), (a - b).abs().max()
+
+
 def test_excp_layer():
     check("layer@0.9")
 
@@ -200,6 +240,7 @@ def test_excp_official():
 
 
 if __name__ == "__main__":
-    for v in sys.argv[1:] or ["G", "H", "H-plan", "G-rho", "layer@0.9", "excp@0.5", "excp@0.95"]:
+    test_no_dropout_and_midpoint()
+    for v in sys.argv[1:] or ["G", "H", "H-plan", "H-mf", "H-pool2", "H-pool2m", "G-rho", "layer@0.9", "excp@0.5", "excp@0.95"]:
         check(v)
     print("PASS")

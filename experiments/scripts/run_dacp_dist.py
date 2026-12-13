@@ -35,7 +35,7 @@ import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from experiments.lib.dacp_dist import Comm, DACPSelector, RoundStats, local  # noqa: E402
+from experiments.lib.dacp_dist import Comm, DACPSelector, RoundStats, local, no_dropout  # noqa: E402
 
 
 REPLICA_GROUP = None
@@ -335,32 +335,35 @@ def max_over_ranks(x):
 @torch.no_grad()
 def grad_mean(sel, model, data, nb, offset=0, lf=None):
     acc = [torch.zeros_like(s.d) for s in sel.shards]
-    for j in range(nb):
-        with torch.enable_grad():
-            model.zero_grad(set_to_none=True)
-            (lf or loss_fn(model))(data.batch("score", offset + 10_000 + j, dist.get_rank(),
-                                              args_global.micro_batch)).backward()
-        for a, g in zip(acc, sel._local_grads()):
-            a.add_(g)
+    with no_dropout(model):
+        for j in range(nb):
+            with torch.enable_grad():
+                model.zero_grad(set_to_none=True)
+                (lf or loss_fn(model))(data.batch("score", offset + 10_000 + j, dist.get_rank(),
+                                                  args_global.micro_batch)).backward()
+            for a, g in zip(acc, sel._local_grads()):
+                a.add_(g)
     model.zero_grad(set_to_none=True)
     r = sel.comm.replica_sum(acc)
     return [a / (nb * r) for a in acc]
 
 
 def parse_method(spec, args):
-    """'name[:KxB[s]][:k<kappa>][:r<rho>][:plan]'; suffix 's' rescores the same B batches in every
-    round, k and r override --kappa and --rho for this method, and 'plan' runs DACP-H's HVP along
-    the round's tentative deletions instead of all survivors."""
+    """'name[:KxB[s]][:k<kappa>][:r<rho>][:e<eta>][:plan|:mf|:pool[<beta>[m]]]'; suffix 's' rescores
+    the same B batches in every round, k/r/e override --kappa/--rho/--eta, and plan/mf/pool select
+    DACP-H's HVP direction."""
     name, *opts = spec.split(":")
     cfg = {"K": args.rounds, "B": args.batches, "shared": args.shared_batches, "kappa": args.kappa, "rho": args.rho,
-           "plan": False}
+           "eta": args.eta, "h_dir": "survivors"}
     for o in opts:
-        if o == "plan":
-            cfg["plan"] = True
+        if o in ("plan", "mf") or o.startswith("pool"):
+            cfg["h_dir"] = o
         elif o[0] == "k":
             cfg["kappa"] = float(o[1:])
         elif o[0] == "r":
             cfg["rho"] = float(o[1:])
+        elif o[0] == "e":
+            cfg["eta"] = float(o[1:])
         else:
             cfg["shared"] = o.endswith("s")
             cfg["K"], cfg["B"] = (int(x) for x in o.rstrip("s").split("x"))
@@ -380,7 +383,7 @@ def adam_vbar(model, opt, sel=None):
         sums.append(float(local(v).double().sum()) if v is not None else 0.0)
         nums.append(p.numel())
     t = torch.tensor(sums, dtype=torch.float64, device="cuda")
-    dist.all_reduce(t)
+    dist.all_reduce(t, group=sel.comm.count_group if sel is not None else None)
     return {n: float(x) / k for n, x, k in zip(names, t.tolist(), nums)}
 
 
@@ -403,11 +406,11 @@ def run_method(sel, model, data, method, rate, args, offset=0, vbar=None):
                                args.micro_batch) for j in range(B)] for k in range(K)]
         with scoring_kernels():
             rounds = sel.run(scoring_loss(model, method), batches, rate, cfg["kappa"], "H" if method == "dacp-h" else "G",
-                             args.eta, sync, rho=cfg["rho"] if method == "dacp-g-rho" else 0.0,
-                             h_dir="plan" if cfg["plan"] else "survivors")
+                             cfg["eta"], sync, rho=cfg["rho"] if method == "dacp-g-rho" else 0.0,
+                             h_dir=cfg["h_dir"])
         extra = {"K": K, "B": B, "shared": shared, "kappa": cfg["kappa"]}
         if method == "dacp-h":
-            extra.update(eta=args.eta, hvp_direction="plan" if cfg["plan"] else "survivors")
+            extra.update(eta=cfg["eta"], hvp_direction=cfg["h_dir"])
         if method == "dacp-g-rho":
             extra["rho"] = cfg["rho"]
     else:
@@ -612,7 +615,7 @@ def main():
     ap.add_argument("--save-masks", help="directory for the gathered deleted sets (packed bits)")
     ap.add_argument("--out", required=True)
     args = args_global = ap.parse_args()
-    if "dacp-h" in args.methods.split(",") and args.param_dtype == "bf16":
+    if any(m.startswith("dacp-h") for m in args.methods.split(",")) and args.param_dtype == "bf16":
         print("warning: DACP-H under --param-dtype bf16 differences two BF16 gradients; "
               "use bf16-autocast or fp32 for its scoring passes", file=sys.stderr, flush=True)
     torch.backends.cuda.matmul.allow_tf32 = False  # the HVP difference needs full FP32 products
