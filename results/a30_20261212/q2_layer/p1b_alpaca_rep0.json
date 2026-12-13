@@ -1,0 +1,236 @@
+{
+ "args": {
+  "model": "/lihongliang/fangzl/dacp-assets/data/models/pythia-1b",
+  "checkpoint": "ckpt/p1b_alpaca",
+  "tokens": "data/alpaca_train_pythia.bin",
+  "heldout_tokens": "data/alpaca_val_pythia.bin",
+  "seq_len": 128,
+  "micro_batch": 1,
+  "train_steps": 0,
+  "resume_steps": 0,
+  "lr": 1e-05,
+  "warmup": 50,
+  "weight_decay": 0.0,
+  "lr_schedule": "constant",
+  "min_lr_ratio": 0.1,
+  "total_steps": 0,
+  "log_every": 50,
+  "rates": "0.7,0.84,0.9,0.95,0.98",
+  "frontier": false,
+  "methods": "excp-layer",
+  "rounds": 16,
+  "batches": 16,
+  "shared_batches": false,
+  "kappa": 1.0,
+  "eta": 0.1,
+  "rho": 4.0,
+  "score_offset": 0,
+  "calib_batches": 64,
+  "eval_batches": 0,
+  "shard": "full",
+  "model_group": 0,
+  "param_dtype": "fp32",
+  "score_dtype": "auto",
+  "score_attn": "auto",
+  "eval_dtype": "fp32",
+  "ref_dtype": "fp32",
+  "save_dtype": "fp32",
+  "ckpt_format": "raw",
+  "act_ckpt": false,
+  "drop_optimizer": false,
+  "deterministic": false,
+  "failures": "",
+  "reference": "pretrained",
+  "eval_every": 500,
+  "write_dir": null,
+  "save_state_dir": null,
+  "save_state_steps": "",
+  "resume_state": null,
+  "data_offset": 0,
+  "save_theta": null,
+  "save_masks": null,
+  "out": "results/q2_layer/p1b_alpaca_rep0.json"
+ },
+ "world": 2,
+ "gpu": "NVIDIA A30",
+ "torch": "2.7.0+cu126",
+ "build_seconds": 8.27836374938488,
+ "loss_theta": 2.2067348243869267,
+ "calib_loss_theta": 2.2234839126467705,
+ "selector_init_seconds": 0.7060834169387817,
+ "eligible_entries": 805306368,
+ "dacp_state_bytes_per_rank": 6845104128.0,
+ "results": [
+  {
+   "method": "excp-layer",
+   "rule": "excp-layer",
+   "calib_loss": 2.2000455744564533,
+   "rate": 0.7,
+   "selection_seconds": 1.241737887263298,
+   "heldout_loss": 2.1826084981285607,
+   "collectives": 112,
+   "collective_seconds_rank0": 0.018206551671028137,
+   "scalar_bytes_per_rank": 16520,
+   "replica_collectives": 0,
+   "replica_seconds_rank0": 0.0,
+   "replica_bytes_per_rank": 0,
+   "peak_memory_bytes": 8994659328.0,
+   "fingerprint": {
+    "deleted": 563714457,
+    "key_sum": 1376874159,
+    "key_sq_sum": 1665041388
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 563714457,
+     "scoring_seconds": 0.0,
+     "selection_seconds": 0.0,
+     "restore_seconds": 0.0,
+     "bisection_steps": 31,
+     "tie_steps": 46,
+     "collectives": 81,
+     "predicted_change": 0.0
+    }
+   ],
+   "damage_millinats": -24.12632625836597
+  },
+  {
+   "method": "excp-layer",
+   "rule": "excp-layer",
+   "calib_loss": 2.223126458004117,
+   "rate": 0.84,
+   "selection_seconds": 1.2098898142576218,
+   "heldout_loss": 2.206099165013203,
+   "collectives": 112,
+   "collective_seconds_rank0": 0.016369283199310303,
+   "scalar_bytes_per_rank": 16520,
+   "replica_collectives": 0,
+   "replica_seconds_rank0": 0.0,
+   "replica_bytes_per_rank": 0,
+   "peak_memory_bytes": 8994656256.0,
+   "fingerprint": {
+    "deleted": 676457349,
+    "key_sum": 737722181,
+    "key_sq_sum": 1195627266
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 676457349,
+     "scoring_seconds": 0.0,
+     "selection_seconds": 0.0,
+     "restore_seconds": 0.0,
+     "bisection_steps": 31,
+     "tie_steps": 46,
+     "collectives": 81,
+     "predicted_change": 0.0
+    }
+   ],
+   "damage_millinats": -0.6356593737235627
+  },
+  {
+   "method": "excp-layer",
+   "rule": "excp-layer",
+   "calib_loss": 2.26108287461102,
+   "rate": 0.9,
+   "selection_seconds": 1.2111953645944595,
+   "heldout_loss": 2.2449083977020705,
+   "collectives": 112,
+   "collective_seconds_rank0": 0.01549328863620758,
+   "scalar_bytes_per_rank": 16520,
+   "replica_collectives": 0,
+   "replica_seconds_rank0": 0.0,
+   "replica_bytes_per_rank": 0,
+   "peak_memory_bytes": 8994658304.0,
+   "fingerprint": {
+    "deleted": 724775731,
+    "key_sum": 395408863,
+    "key_sq_sum": 1347678451
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 724775731,
+     "scoring_seconds": 0.0,
+     "selection_seconds": 0.0,
+     "restore_seconds": 0.0,
+     "bisection_steps": 31,
+     "tie_steps": 46,
+     "collectives": 81,
+     "predicted_change": 0.0
+    }
+   ],
+   "damage_millinats": 38.17357331514381
+  },
+  {
+   "method": "excp-layer",
+   "rule": "excp-layer",
+   "calib_loss": 2.333378352224827,
+   "rate": 0.95,
+   "selection_seconds": 1.2118051946163177,
+   "heldout_loss": 2.3190875875032866,
+   "collectives": 112,
+   "collective_seconds_rank0": 0.01549924910068512,
+   "scalar_bytes_per_rank": 16520,
+   "replica_collectives": 0,
+   "replica_seconds_rank0": 0.0,
+   "replica_bytes_per_rank": 0,
+   "peak_memory_bytes": 8994659328.0,
+   "fingerprint": {
+    "deleted": 765041049,
+    "key_sum": 408767663,
+    "key_sq_sum": 826395771
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 765041049,
+     "scoring_seconds": 0.0,
+     "selection_seconds": 0.0,
+     "restore_seconds": 0.0,
+     "bisection_steps": 31,
+     "tie_steps": 46,
+     "collectives": 81,
+     "predicted_change": 0.0
+    }
+   ],
+   "damage_millinats": 112.35276311635988
+  },
+  {
+   "method": "excp-layer",
+   "rule": "excp-layer",
+   "calib_loss": 2.4240932492539287,
+   "rate": 0.98,
+   "selection_seconds": 1.205476075410843,
+   "heldout_loss": 2.411092821428409,
+   "collectives": 112,
+   "collective_seconds_rank0": 0.01564444601535797,
+   "scalar_bytes_per_rank": 16520,
+   "replica_collectives": 0,
+   "replica_seconds_rank0": 0.0,
+   "replica_bytes_per_rank": 0,
+   "peak_memory_bytes": 8994652160.0,
+   "fingerprint": {
+    "deleted": 789200240,
+    "key_sum": 1279757629,
+    "key_sq_sum": 27855833
+   },
+   "rounds": [
+    {
+     "round": 1,
+     "target_deleted": 789200240,
+     "scoring_seconds": 0.0,
+     "selection_seconds": 0.0,
+     "restore_seconds": 0.0,
+     "bisection_steps": 31,
+     "tie_steps": 46,
+     "collectives": 81,
+     "predicted_change": 0.0
+    }
+   ],
+   "damage_millinats": 204.35799704148218
+  }
+ ],
+ "total_seconds": 384.9648790061474
+}
