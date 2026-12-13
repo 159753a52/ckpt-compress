@@ -70,14 +70,15 @@ class Tokens:
         """Number of held-out steps that tile the held-out file (each rank reads mb windows per step)."""
         return ((len(self.h) - 1) // self.T) // (dist.get_world_size() * mb)
 
-    def batch(self, split, step, rank, mb, seed=0):
+    def batch(self, split, step, rank, mb, seed=0, group_world=None):
+        world = dist.get_world_size() if group_world is None else group_world
         if split == "heldout" and self.h is not None:
-            first = (step * dist.get_world_size() + rank) * mb
+            first = (step * world + rank) * mb
             x = np.stack([self.h[w * self.T:(w + 1) * self.T + 1] for w in range(first, first + mb)])
             return torch.from_numpy(x.astype(np.int64)).cuda(non_blocking=True)
         lo, hi = self.ranges[split]
         g = np.random.default_rng([seed, {"train": 1, "score": 2, "heldout": 3}[split], step])
-        starts = g.integers(lo, hi, size=(dist.get_world_size() * mb,))[rank * mb:(rank + 1) * mb]
+        starts = g.integers(lo, hi, size=(world * mb,))[rank * mb:(rank + 1) * mb]
         x = np.stack([self.a[s:s + self.T + 1] for s in starts]).astype(np.int64)
         return torch.from_numpy(x).cuda(non_blocking=True)
 
@@ -237,15 +238,19 @@ def scoring_loss(model, method):
     return g
 
 
-def scoring_kernels():
-    """Attention kernel for scoring passes (forward and backward). The finite-difference HVP of
-    DACP-H subtracts two gradients that differ by O(eta * d); the default FP32 SDPA kernel
-    (memory-efficient, atomic accumulation) adds noise of that order, the math kernel does not."""
+def scoring_kernels(method="dacp-h"):
+    """Attention kernel for scoring passes (forward and backward). In 'auto' mode, only DACP-H
+    uses SDPBackend.MATH (clean FP32 curvature); first-order rules use the fast default SDPA."""
     import contextlib
-    if args_global.score_attn != "math":
+    use_math = args_global.score_attn == "math" or (args_global.score_attn == "auto" and method == "dacp-h")
+    if not use_math:
         return contextlib.nullcontext()
     from torch.nn.attention import SDPBackend, sdpa_kernel
     return sdpa_kernel(SDPBackend.MATH)
+
+
+def eval_autocast(args):
+    return torch.autocast("cuda", dtype=torch.bfloat16, enabled=getattr(args, "eval_dtype", "fp32") == "bf16")
 
 
 @torch.no_grad()
@@ -253,8 +258,9 @@ def heldout(model, data, args):
     model.eval()
     tot = torch.zeros(1, device="cuda", dtype=torch.float64)
     nb = args.eval_batches or data.heldout_batches(args.micro_batch)
-    for i in range(nb):
-        tot += loss_fn(model)(data.batch("heldout", i, dist.get_rank(), args.micro_batch, seed=7)).double()
+    with eval_autocast(args):
+        for i in range(nb):
+            tot += loss_fn(model)(data.batch("heldout", i, dist.get_rank(), args.micro_batch, seed=7)).double()
     dist.all_reduce(tot)
     model.train()
     reshard_all(model)
@@ -267,8 +273,9 @@ def calib_loss(model, data, args):
     data), for choosing settings such as rho."""
     model.eval()
     tot = torch.zeros(1, device="cuda", dtype=torch.float64)
-    for i in range(args.calib_batches):
-        tot += loss_fn(model)(data.batch("score", 900_000 + i, dist.get_rank(), args.micro_batch, seed=11)).double()
+    with eval_autocast(args):
+        for i in range(args.calib_batches):
+            tot += loss_fn(model)(data.batch("score", 900_000 + i, dist.get_rank(), args.micro_batch, seed=11)).double()
     dist.all_reduce(tot)
     model.train()
     reshard_all(model)
@@ -289,22 +296,34 @@ def reshard_all(model):
 
 def make_opt(model, args):
     reshard_all(model)
-    return torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.0)
+    return torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=args.weight_decay)
 
 
-def train(model, data, steps, args, start=0, tag="train", opt=None, hook=None):
-    """Steps start..start+steps-1 of one schedule (linear warmup, then constant LR).
+def scheduled_lr(step, total_steps, args):
+    if step < args.warmup:
+        return args.lr * (step + 1) / max(1, args.warmup)
+    if args.lr_schedule == "cosine":
+        prog = (step + 1 - args.warmup) / max(1, total_steps - args.warmup)
+        c = 0.5 * (1.0 + math.cos(math.pi * min(1.0, max(0.0, prog))))
+        return args.lr * (args.min_lr_ratio + (1.0 - args.min_lr_ratio) * c)
+    return args.lr
+
+
+def train(model, data, steps, args, start=0, tag="train", opt=None, hook=None, total_steps=None):
+    """Steps start..start+steps-1 of one schedule (linear warmup, then constant or cosine LR).
 
     hook(step) runs after each update and returns the seconds to exclude from the timing."""
     opt = opt or make_opt(model, args)
+    horizon = total_steps or args.total_steps or (start + steps)
     model.train()
     torch.cuda.synchronize()
     t0 = time.perf_counter()
     excluded = 0.0
     losses = []
     for s in range(start, start + steps):
+        lr = scheduled_lr(s, horizon, args)
         for g in opt.param_groups:
-            g["lr"] = args.lr * min(1.0, (s + 1) / max(1, args.warmup))
+            g["lr"] = lr
         with train_autocast():
             loss = loss_fn(model)(data.batch("train", s + args.data_offset, dist.get_rank(), args.micro_batch))
         loss.backward()
@@ -332,20 +351,34 @@ def max_over_ranks(x):
     return float(t.item())
 
 
+def _score_batch_coords(sel):
+    """(group_rank, group_world, replica_id, n_replicas) so HSDP replicas draw disjoint, parity-aligned
+    model-group batches identical to 1-replica FSDP or single-GPU runs."""
+    if sel.comm.replica_group is None:
+        return dist.get_rank(), dist.get_world_size(), 0, 1
+    return (dist.get_rank(sel.comm.count_group), dist.get_world_size(sel.comm.count_group),
+            dist.get_rank(sel.comm.replica_group), dist.get_world_size(sel.comm.replica_group))
+
+
 @torch.no_grad()
 def grad_mean(sel, model, data, nb, offset=0, lf=None):
+    g_rank, g_world, r_id, n_rep = _score_batch_coords(sel)
+    nb_local = max(1, nb // n_rep)
     acc = [torch.zeros_like(s.d) for s in sel.shards]
     with no_dropout(model):
-        for j in range(nb):
+        for j in range(nb_local):
             with torch.enable_grad():
                 model.zero_grad(set_to_none=True)
-                (lf or loss_fn(model))(data.batch("score", offset + 10_000 + j, dist.get_rank(),
-                                                  args_global.micro_batch)).backward()
-            for a, g in zip(acc, sel._local_grads()):
-                a.add_(g)
+                step = offset + 10_000 + j * n_rep + r_id
+                (lf or loss_fn(model))(data.batch("score", step, g_rank,
+                                                  args_global.micro_batch, group_world=g_world)).backward()
+            for a, s in zip(acc, sel.shards):
+                if s.param.grad is not None:
+                    a.add_(local(s.param.grad).detach().float())
+                    s.param.grad = None
     model.zero_grad(set_to_none=True)
     r = sel.comm.replica_sum(acc)
-    return [a / (nb * r) for a in acc]
+    return [a / (nb_local * r) for a in acc]
 
 
 def parse_method(spec, args):
@@ -389,6 +422,28 @@ def adam_vbar(model, opt, count_group=None):
     return {n: float(x) / k for n, x, k in zip(names, t.tolist(), nums)}
 
 
+def _comm_snap(comm):
+    return (comm.calls, comm.seconds, comm.scalar_bytes,
+            comm.replica_calls, comm.replica_seconds, comm.replica_bytes)
+
+
+def _comm_diff(before, after):
+    return {
+        "collectives": after[0] - before[0],
+        "collective_seconds_rank0": after[1] - before[1],
+        "scalar_bytes_per_rank": after[2] - before[2],
+        "replica_collectives": after[3] - before[3],
+        "replica_seconds_rank0": after[4] - before[4],
+        "replica_bytes_per_rank": after[5] - before[5],
+    }
+
+
+def _build_scoring_batches(sel, data, K, B, shared, offset, micro_batch):
+    g_rank, g_world, r_id, n_rep = _score_batch_coords(sel)
+    return [[data.batch("score", offset + (k if not shared else 0) * (B * n_rep) + j * n_rep + r_id,
+                        g_rank, micro_batch, group_world=g_world) for j in range(B)] for k in range(K)]
+
+
 def run_method(sel, model, data, method, rate, args, offset=0, vbar=None):
     spec = method
     method, cfg = parse_method(spec, args)
@@ -398,15 +453,14 @@ def run_method(sel, model, data, method, rate, args, offset=0, vbar=None):
     sel.restore()
     sync = torch.cuda.synchronize
     sync()
-    calls0, csec0 = sel.comm.calls, sel.comm.seconds
+    c0 = _comm_snap(sel.comm)
     torch.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
     rounds = []
     extra = {}
     if method in ("dacp-g", "dacp-h", "dacp-g-rho"):
-        batches = [[data.batch("score", offset + (k if not shared else 0) * B + j, dist.get_rank(),
-                               args.micro_batch) for j in range(B)] for k in range(K)]
-        with scoring_kernels():
+        batches = _build_scoring_batches(sel, data, K, B, shared, offset, args.micro_batch)
+        with scoring_kernels(method):
             rounds = sel.run(scoring_loss(model, method), batches, rate, cfg["kappa"], "H" if method == "dacp-h" else "G",
                              cfg["eta"], sync, rho=cfg["rho"] if method == "dacp-g-rho" else 0.0,
                              h_dir=cfg["h_dir"])
@@ -426,35 +480,99 @@ def run_method(sel, model, data, method, rate, args, offset=0, vbar=None):
             assert vbar is not None, "excp-official needs the Adam second moments (train here or vbar.json)"
             scores, extra = sel.excp_official_scores([vbar[s.name] for s in sel.shards], target)
         elif method == "inshrinkerator":  # |mean gradient * weight| on eight scoring batches
-            with scoring_kernels():
+            with scoring_kernels(method):
                 gm = grad_mean(sel, model, data, 8, offset, scoring_loss(model, method))
             scores = [(g * (s.b.float() + s.d)).abs() for g, s in zip(gm, sel.shards)]
+            del gm
         sel.select(scores, target, st)
+        del scores
         sel.restore()
         rounds = [st]
     sync()
     sec = time.perf_counter() - t0
+    c1 = _comm_snap(sel.comm)
     peak = max_over_ranks(torch.cuda.max_memory_allocated())
     loss = heldout(model, data, args)
     if args.calib_batches:
         extra["calib_loss"] = calib_loss(model, data, args)
     fp = sel.fingerprint()
     return {"method": spec, "rule": method, **extra, "rate": rate, "selection_seconds": sec, "heldout_loss": loss,
-            "collectives": sel.comm.calls - calls0, "collective_seconds_rank0": sel.comm.seconds - csec0,
-            "peak_memory_bytes": peak, "fingerprint": fp,
+            **_comm_diff(c0, c1), "peak_memory_bytes": peak, "fingerprint": fp,
             "rounds": [r.__dict__ for r in rounds]}
 
 
-def save_theta(model, out, config_src=None):
+def run_frontier(sel, model, data, spec, rates, args, offset=0):
+    """Evaluate all target rates in one progressive pass whose schedule is the union of a geometric
+    grid up to max(rates) and the requested rates (matches the paper's 32B frontier protocol)."""
+    method, cfg = parse_method(spec, args)
+    assert method in ("dacp-g", "dacp-g-rho"), f"--frontier requires dacp-g or dacp-g-rho, got {spec}"
+    req = sorted({float(r) for r in rates})
+    rmax = req[-1]
+    base_k = max(cfg["K"], 8)
+    grid = [1.0 - (1.0 - rmax) ** (k / base_k) for k in range(1, base_k + 1)]
+    # Merge geometric grid with requested rates, deduplicating points within 1e-4
+    schedule = []
+    for r in sorted(grid + req):
+        if not schedule or r - schedule[-1] > 1e-4:
+            schedule.append(r)
+        elif any(abs(r - q) <= 1e-6 for q in req):
+            schedule[-1] = r
+    req_set = {r for r in schedule if any(abs(r - q) <= 1e-6 for q in req)}
+    for s in sel.shards:
+        s.keep.fill_(True)
+    sel.restore()
+    sync = torch.cuda.synchronize
+    sync()
+    c0 = _comm_snap(sel.comm)
+    torch.cuda.reset_peak_memory_stats()
+    t0 = time.perf_counter()
+    batches = _build_scoring_batches(sel, data, len(schedule), cfg["B"], cfg["shared"], offset, args.micro_batch)
+    out = []
+    seen_rounds = []
+
+    def on_round(r_k, st):
+        seen_rounds.append(st.__dict__)
+        if r_k not in req_set:
+            return
+        sync()
+        sec = time.perf_counter() - t0
+        c1 = _comm_snap(sel.comm)
+        peak = max_over_ranks(torch.cuda.max_memory_allocated())
+        loss = heldout(model, data, args)
+        extra = {"K": len(seen_rounds), "B": cfg["B"], "shared": cfg["shared"], "kappa": cfg["kappa"], "frontier": True}
+        if method == "dacp-g-rho":
+            extra["rho"] = cfg["rho"]
+        if args.calib_batches:
+            extra["calib_loss"] = calib_loss(model, data, args)
+        fp = sel.fingerprint()
+        out.append({"method": spec, "rule": method, **extra, "rate": r_k, "selection_seconds": sec,
+                    "heldout_loss": loss, **_comm_diff(c0, c1), "peak_memory_bytes": peak,
+                    "fingerprint": fp, "rounds": list(seen_rounds)})
+
+    with scoring_kernels(method):
+        sel.run(scoring_loss(model, method), batches, rmax, cfg["kappa"], "G", cfg["eta"], sync,
+                rho=cfg["rho"] if method == "dacp-g-rho" else 0.0, schedule=schedule, on_round=on_round)
+    return out
+
+
+def save_theta(model, out, config_src=None, save_dtype="fp32"):
     from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
     from safetensors.torch import save_file
-    import shutil
+    import gc, shutil
     sd = get_model_state_dict(model, options=StateDictOptions(full_state_dict=True, cpu_offload=True))
     if dist.get_rank() == 0:
         Path(out).mkdir(parents=True, exist_ok=True)
-        save_file({k: v.contiguous() for k, v in sd.items()}, str(Path(out) / "model.safetensors"))
+        dt = torch.bfloat16 if save_dtype == "bf16" else None
+        for k in list(sd.keys()):
+            v = sd[k]
+            if dt is not None and v.is_floating_point():
+                v = v.to(dt)
+            sd[k] = v.contiguous()
+        save_file(sd, str(Path(out) / "model.safetensors"))
         if config_src and (Path(config_src) / "config.json").exists():
             shutil.copy2(Path(config_src) / "config.json", Path(out) / "config.json")
+    del sd
+    gc.collect()
     dist.barrier()
 
 
@@ -474,42 +592,184 @@ def save_masks(sel, out):
         np.save(out, np.concatenate(bits))
 
 
+def _write_json_atomic(path, obj):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=1))
+    os.replace(tmp, p)
+
+
 @torch.no_grad()
-def write_ckpt(sel, model, out_dir, compressed):
-    """Write this rank's checkpoint shard (full weights, or kept residual entries + bitmask
-    for eligible weights and full values for the rest); under HSDP only replica 0 writes so
-    exactly one model copy is stored. Returns (total bytes of one model copy, max write seconds)."""
+def _pack_table4_eligible(s):
+    keep = s.keep.flatten()
+    mask = torch.from_numpy(np.packbits(keep.cpu().numpy()))
+    vals = s.d.flatten()[keep]
+    if vals.numel() == 0:
+        return {"mask": mask, "q4": torch.empty(0, dtype=torch.uint8), "lo": 0.0, "scale": 1.0, "n": 0}
+    lo = vals.min()
+    hi = vals.max()
+    scale = (hi - lo).clamp_min(1e-12) / 15.0
+    q = ((vals - lo) / scale).round().clamp(0, 15).to(torch.uint8)
+    n = int(q.numel())
+    if n & 1:
+        q = F.pad(q, (0, 1))
+    packed = (q[0::2] | (q[1::2] << 4)).cpu()
+    return {"mask": mask, "q4": packed, "lo": float(lo), "scale": float(scale), "n": n}
+
+
+@torch.no_grad()
+def _pack_table4_other(p):
+    w = local(p).detach()
+    if w.dim() >= 2:
+        wf = w.float()
+        scale = wf.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12) / 127.0
+        q8 = (wf / scale).round().clamp(-127, 127).to(torch.int8).cpu()
+        return {"q8": q8, "scale": scale.half().cpu()}
+    return w.cpu()
+
+
+@torch.no_grad()
+def write_ckpt(sel, model, out_dir, compressed, opt=None, fmt="raw"):
+    """Write this rank's checkpoint shard and time both packing (D2H + bitpack/quantize) and
+    storage I/O (torch.save + flush + fsync); under HSDP only replica 0 writes so exactly one
+    model copy is stored. Returns dict with byte counts and pack/io/total seconds."""
     is_writer = sel.comm.replica_group is None or dist.get_rank(sel.comm.replica_group) == 0
-    obj = {}
+    weights_obj, opt_obj = {}, {}
     path = Path(out_dir) / ("compressed" if compressed else "full") / f"rank{dist.get_rank():05d}.pt"
+    opt_path = Path(out_dir) / ("compressed" if compressed else "full") / f"rank{dist.get_rank():05d}_opt.pt"
+    dist.barrier()
+    torch.cuda.synchronize()
+    t_pack0 = time.perf_counter()
     if is_writer:
         own = {id(s.param) for s in sel.shards}
         for s in sel.shards:
             if compressed:
-                keep = s.keep.flatten()
-                obj[s.name] = {"mask": torch.from_numpy(np.packbits(keep.cpu().numpy())),
-                               "values": s.d.flatten()[keep].cpu()}
+                if fmt == "table4":
+                    weights_obj[s.name] = _pack_table4_eligible(s)
+                else:
+                    keep = s.keep.flatten()
+                    weights_obj[s.name] = {"mask": torch.from_numpy(np.packbits(keep.cpu().numpy())),
+                                           "values": s.d.flatten()[keep].cpu()}
             else:
-                obj[s.name] = local(s.param).detach().cpu()
+                weights_obj[s.name] = local(s.param).detach().cpu()
         for name, p in model.named_parameters():
             if id(p) not in own:
-                obj[name] = local(p).detach().cpu()
+                weights_obj[name] = _pack_table4_other(p) if (compressed and fmt == "table4") else local(p).detach().cpu()
+        if opt is not None and fmt == "table4":
+            for name, p in model.named_parameters():
+                st = opt.state.get(p)
+                if not st:
+                    continue
+                m_t, v_t = st.get("exp_avg"), st.get("exp_avg_sq")
+                if m_t is not None and v_t is not None:
+                    ml, vl = local(m_t).detach(), local(v_t).detach()
+                    if compressed:
+                        opt_obj[name] = (ml.to(torch.bfloat16).cpu(), vl.to(torch.bfloat16).cpu())
+                    else:
+                        opt_obj[name] = (ml.float().cpu(), vl.float().cpu())
         path.parent.mkdir(parents=True, exist_ok=True)
+    torch.cuda.synchronize()
+    pack_sec = time.perf_counter() - t_pack0 if is_writer else 0.0
     dist.barrier()
-    sec = 0.0
-    nbytes = 0
+    io_sec = 0.0
+    w_bytes = 0
+    o_bytes = 0
     if is_writer:
         t0 = time.perf_counter()
         with open(path, "wb") as f:
-            torch.save(obj, f)
+            torch.save(weights_obj, f)
             f.flush()
             os.fsync(f.fileno())
-        sec = time.perf_counter() - t0
-        nbytes = path.stat().st_size
+        w_bytes = path.stat().st_size
         path.unlink()
-    size = torch.tensor([nbytes], dtype=torch.int64, device="cuda")
-    dist.all_reduce(size)
-    return int(size.item()), max_over_ranks(sec)
+        if opt_obj:
+            with open(opt_path, "wb") as f:
+                torch.save(opt_obj, f)
+                f.flush()
+                os.fsync(f.fileno())
+            o_bytes = opt_path.stat().st_size
+            opt_path.unlink()
+        io_sec = time.perf_counter() - t0
+    sizes = torch.tensor([w_bytes, o_bytes], dtype=torch.int64, device="cuda")
+    dist.all_reduce(sizes)
+    bw, bo = int(sizes[0].item()), int(sizes[1].item())
+    psec = max_over_ranks(pack_sec)
+    isec = max_over_ranks(io_sec)
+    return {"bytes": bw + bo, "bytes_weights": bw, "bytes_optimizer": bo,
+            "pack_seconds": psec, "write_seconds": isec, "total_seconds": psec + isec}
+
+
+@torch.no_grad()
+def save_train_state(model, opt, sel, step, traj, state_dir):
+    """Save per-rank FSDP2/HSDP sharded training state for crash resumption or shared-prefix forking."""
+    out = Path(state_dir) / f"step_{step}"
+    out.mkdir(parents=True, exist_ok=True)
+    params = {n: local(p).detach().cpu() for n, p in model.named_parameters()}
+    opt_state = {}
+    for n, p in model.named_parameters():
+        st = opt.state.get(p)
+        if not st:
+            continue
+        rec_st = {}
+        for k, v in st.items():
+            if isinstance(v, torch.Tensor):
+                rec_st[k] = local(v).detach().cpu()
+            else:
+                rec_st[k] = v
+        opt_state[n] = rec_st
+    ref_b = {s.name: s.b.detach().cpu() for s in sel.shards} if sel is not None else None
+    payload = {"step": step, "params": params, "opt": opt_state, "ref_b": ref_b,
+               "rng_cpu": torch.get_rng_state(), "rng_cuda": torch.cuda.get_rng_state()}
+    p = out / f"rank{dist.get_rank():05d}.pt"
+    tmp = p.with_suffix(".pt.tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, p)
+    if dist.get_rank() == 0:
+        _write_json_atomic(out / "meta.json", {"step": step, "traj": traj})
+    dist.barrier()
+    log(f"saved sharded training state to {out}")
+
+
+@torch.no_grad()
+def load_train_state(model, opt, sel, state_dir):
+    """Load per-rank sharded training state saved by save_train_state(); returns (step, traj)."""
+    from torch.distributed.tensor import DTensor
+    src = Path(state_dir)
+    payload = torch.load(src / f"rank{dist.get_rank():05d}.pt", map_location="cpu", weights_only=False)
+    for n, p in model.named_parameters():
+        local(p).copy_(payload["params"][n].to(local(p).device, local(p).dtype))
+    opt.state.clear()
+    for n, p in model.named_parameters():
+        st = payload["opt"].get(n)
+        if not st:
+            continue
+        dst = {}
+        for k, v in st.items():
+            if isinstance(v, torch.Tensor):
+                if k == "step" or v.ndim == 0:
+                    dst[k] = v.clone()
+                else:
+                    t = v.to(local(p).device)
+                    if isinstance(p, DTensor) and t.shape == local(p).shape:
+                        dst[k] = DTensor.from_local(t, p.device_mesh, p.placements, shape=p.shape, stride=p.stride())
+                    else:
+                        dst[k] = t
+            else:
+                dst[k] = v
+        opt.state[p] = dst
+    if sel is not None and payload.get("ref_b") is not None:
+        for s in sel.shards:
+            if s.name in payload["ref_b"]:
+                s.b.copy_(payload["ref_b"][s.name].to(s.b.device, s.b.dtype))
+    if "rng_cpu" in payload:
+        torch.set_rng_state(payload["rng_cpu"])
+    if "rng_cuda" in payload:
+        torch.cuda.set_rng_state(payload["rng_cuda"])
+    meta = json.loads((src / "meta.json").read_text())
+    dist.barrier()
+    log(f"resumed sharded training state from {src} (step {meta['step']})")
+    return int(meta["step"]), meta["traj"]
 
 
 def make_selector(model, args, count_group, replica_group, tie):
@@ -529,8 +789,10 @@ def make_selector(model, args, count_group, replica_group, tie):
 
 def long_run(model, data, args, count_group, replica_group, tie, rec):
     """One trajectory per method: train, and at every failure step restore from the
-    checkpoint written at that step (lossless for method 'none')."""
+    checkpoint written at that step (lossless for method 'none'). Supports incremental JSON
+    saves, shared pre-failure prefix resumption, and periodic sharded state checkpoints."""
     failures = {int(x) for x in args.failures.split(",") if x}
+    save_steps = {int(x) for x in args.save_state_steps.split(",") if x}
     rate = float(args.rates.split(",")[0])
     rec["trajectories"] = []
     for method in args.methods.split(","):
@@ -539,33 +801,57 @@ def long_run(model, data, args, count_group, replica_group, tie, rec):
         sel = make_selector(model, args, count_group, replica_group, tie) if method != "none" else None
         opt = make_opt(model, args)
         traj = {"method": method, "rate": rate, "reference": args.reference, "eval": [], "restorations": []}
+        start_step = 0
+        if args.resume_state:
+            start_step, prev_traj = load_train_state(model, opt, sel, args.resume_state)
+            traj["eval"] = list(prev_traj.get("eval", []))
+            traj["restorations"] = list(prev_traj.get("restorations", []))
+            traj["resumed_from_step"] = start_step
+        rec["trajectories"].append(traj)
+
+        def flush_out():
+            if dist.get_rank() == 0:
+                _write_json_atomic(args.out, rec)
 
         def hook(step):
             t0 = time.perf_counter()
+            restored_loss = None
             if step in failures and method != "none":
                 before = heldout(model, data, args)
                 sel.refresh()
                 r = run_method(sel, model, data, method, rate, args, offset=100_000 * step,
                                vbar=adam_vbar(model, opt, sel) if method.startswith("excp-official") else None)
-                r.update(step=step, loss_before=before, damage_millinats=1000 * (r["heldout_loss"] - before))
+                restored_loss = r["heldout_loss"]
+                r.update(step=step, loss_before=before, damage_millinats=1000 * (restored_loss - before))
                 if args.write_dir:
-                    r["bytes_compressed"], r["write_seconds_compressed"] = write_ckpt(sel, model, args.write_dir, True)
-                    r["bytes_full"], r["write_seconds_full"] = write_ckpt(sel, model, args.write_dir, False)
+                    ck_c = write_ckpt(sel, model, args.write_dir, True, opt=opt, fmt=args.ckpt_format)
+                    ck_f = write_ckpt(sel, model, args.write_dir, False, opt=opt, fmt=args.ckpt_format)
+                    r["bytes_compressed"], r["write_seconds_compressed"] = ck_c["bytes"], ck_c["write_seconds"]
+                    r["bytes_full"], r["write_seconds_full"] = ck_f["bytes"], ck_f["write_seconds"]
+                    r["ckpt_compressed"], r["ckpt_full"] = ck_c, ck_f
                 if args.reference == "previous":
                     sel.rebase()
                 traj["restorations"].append(r)
                 log(f"[{method}] failure at step {step}: damage {r['damage_millinats']:.1f} mnat, "
                     f"selection {r['selection_seconds']:.1f} s")
+                flush_out()
             if step % args.eval_every == 0 or step == args.train_steps:
-                traj["eval"].append((step, heldout(model, data, args)))
-                log(f"[{method}] step {step} held-out {traj['eval'][-1][1]:.4f}")
+                ev = restored_loss if restored_loss is not None else heldout(model, data, args)
+                traj["eval"].append((step, ev))
+                log(f"[{method}] step {step} held-out {ev:.4f}")
+                flush_out()
+            if args.save_state_dir and step in save_steps:
+                save_train_state(model, opt, sel, step, traj, args.save_state_dir)
             return time.perf_counter() - t0
 
-        traj["eval"].append((0, heldout(model, data, args)))
-        traj["train"] = train(model, data, args.train_steps, args, tag=method, opt=opt, hook=hook)[1]
-        rec["trajectories"].append(traj)
-        if dist.get_rank() == 0:
-            Path(args.out).write_text(json.dumps(rec, indent=1))
+        if start_step == 0:
+            traj["eval"].append((0, heldout(model, data, args)))
+            flush_out()
+        rem = args.train_steps - start_step
+        if rem > 0:
+            traj["train"] = train(model, data, rem, args, start=start_step, tag=method, opt=opt,
+                                  hook=hook, total_steps=args.train_steps)[1]
+        flush_out()
         del sel, opt
         torch.cuda.empty_cache()
 
@@ -585,8 +871,14 @@ def main():
     ap.add_argument("--resume-steps", type=int, default=0)
     ap.add_argument("--lr", type=float, default=1e-5)
     ap.add_argument("--warmup", type=int, default=50)
+    ap.add_argument("--weight-decay", type=float, default=0.0)
+    ap.add_argument("--lr-schedule", choices=("constant", "cosine"), default="constant")
+    ap.add_argument("--min-lr-ratio", type=float, default=0.1)
+    ap.add_argument("--total-steps", type=int, default=0, help="cosine horizon (default: train-steps)")
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--rates", default="0.9")
+    ap.add_argument("--frontier", action="store_true",
+                    help="evaluate dacp-g/dacp-g-rho across all --rates in one progressive pass")
     ap.add_argument("--methods", default="dacp-g,excp,inshrinkerator",
                     help="dacp-g, dacp-h, dacp-g-rho, excp (global |d|), excp-layer (|d|, one rate per tensor), "
                          "excp-official (official per-tensor rule, count matched), inshrinkerator; "
@@ -609,9 +901,15 @@ def main():
     ap.add_argument("--score-dtype", choices=("auto", "fp32"), default="auto",
                     help="bf16-autocast only: auto scores DACP-H in FP32 and the first-order scores in BF16; "
                          "fp32 scores every method in FP32")
-    ap.add_argument("--score-attn", choices=("math", "default"), default="math",
-                    help="SDPA kernel for scoring passes (math: consistent gradients for the DACP-H difference)")
+    ap.add_argument("--score-attn", choices=("auto", "math", "default"), default="auto",
+                    help="SDPA kernel for scoring passes (auto: math for DACP-H, default fast SDPA for first-order)")
+    ap.add_argument("--eval-dtype", choices=("fp32", "bf16"), default="fp32",
+                    help="precision for held-out/calibration forward passes (CE loss stays FP32/FP64)")
     ap.add_argument("--ref-dtype", choices=("bf16", "fp32"), default="bf16")
+    ap.add_argument("--save-dtype", choices=("fp32", "bf16"), default="fp32",
+                    help="dtype when writing --save-theta safetensors")
+    ap.add_argument("--ckpt-format", choices=("raw", "table4"), default="raw",
+                    help="write_ckpt format (table4: 1-bit mask + 4-bit residuals + INT8 embed/head + BF16 Adam)")
     ap.add_argument("--act-ckpt", action="store_true")
     ap.add_argument("--drop-optimizer", action="store_true", help="free Adam states before selection")
     ap.add_argument("--deterministic", action="store_true", help="deterministic kernels (math SDPA, no atomics)")
@@ -621,6 +919,9 @@ def main():
                     help="long run: reference of each residual checkpoint")
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--write-dir", help="time writing each full and compressed checkpoint here (files are removed)")
+    ap.add_argument("--save-state-dir", help="long run: directory for sharded training-state checkpoints")
+    ap.add_argument("--save-state-steps", default="", help="long run: comma-separated steps to save sharded state")
+    ap.add_argument("--resume-state", help="long run: directory step_<N> to resume sharded state from")
     ap.add_argument("--data-offset", type=int, default=0,
                     help="added to the training batch index (e.g. the updates of an earlier stage, so batches are not reused)")
     ap.add_argument("--save-theta", help="directory to save the trained checkpoint theta (safetensors)")
@@ -656,7 +957,7 @@ def main():
         sweep(model, data, args, count_group, replica_group, tie, rec)
     rec["total_seconds"] = time.perf_counter() - t_start
     if dist.get_rank() == 0:
-        Path(args.out).write_text(json.dumps(rec, indent=1))
+        _write_json_atomic(args.out, rec)
     log("done", args.out)
     dist.destroy_process_group()
 
@@ -665,17 +966,21 @@ def sweep(model, data, args, count_group, replica_group, tie, rec):
     """One checkpoint, every rate and method; optionally resume training after each restoration."""
     opt = None
     if args.train_steps:
+        rec["loss_init"] = heldout(model, data, args)
+        log(f"initial held-out loss {rec['loss_init']:.4f}")
         opt, rec["train"] = train(model, data, args.train_steps, args)
     if args.save_theta:
-        save_theta(model, args.save_theta, args.model)
+        save_theta(model, args.save_theta, args.model, save_dtype=args.save_dtype)
     rec["loss_theta"] = heldout(model, data, args)
     if args.calib_batches:
         rec["calib_loss_theta"] = calib_loss(model, data, args)
     vbar = None
     if opt is not None:
         vbar = adam_vbar(model, opt, count_group=count_group)
-        if args.save_theta and dist.get_rank() == 0:
-            (Path(args.save_theta) / "vbar.json").write_text(json.dumps(vbar))
+        if args.save_theta:
+            if dist.get_rank() == 0:
+                (Path(args.save_theta) / "vbar.json").write_text(json.dumps(vbar))
+            dist.barrier()
     elif args.checkpoint and (Path(args.checkpoint) / "vbar.json").exists():
         vbar = json.loads((Path(args.checkpoint) / "vbar.json").read_text())
     if opt is not None and args.drop_optimizer:
@@ -693,15 +998,35 @@ def sweep(model, data, args, count_group, replica_group, tie, rec):
         if args.resume_steps else {}
 
     rec["results"] = []
-    for rate in [float(x) for x in args.rates.split(",")]:
-        for method in args.methods.split(","):
+    rates = [float(x) for x in args.rates.split(",")]
+    methods = args.methods.split(",")
+    frontier_done = set()
+    if args.frontier and len(rates) > 1:
+        for spec in methods:
+            mname, _ = parse_method(spec, args)
+            if mname in ("dacp-g", "dacp-g-rho"):
+                for r in run_frontier(sel, model, data, spec, rates, args, offset=args.score_offset):
+                    r["damage_millinats"] = 1000 * (r["heldout_loss"] - rec["loss_theta"])
+                    log(f"{spec} [frontier] @ {r['rate']:.2%}: damage {r['damage_millinats']:.1f} mnat, "
+                        f"{r['selection_seconds']:.1f} s, {r['collectives']} collectives")
+                    rec["results"].append(r)
+                frontier_done.add(spec)
+                if dist.get_rank() == 0:
+                    _write_json_atomic(args.out, rec)
+    for rate in rates:
+        for method in methods:
+            if method in frontier_done:
+                continue
             r = run_method(sel, model, data, method, rate, args, offset=args.score_offset, vbar=vbar)
             r["damage_millinats"] = 1000 * (r["heldout_loss"] - rec["loss_theta"])
             log(f"{method} @ {rate:.2%}: damage {r['damage_millinats']:.1f} mnat, "
                 f"{r['selection_seconds']:.1f} s, {r['collectives']} collectives")
             if args.write_dir:
-                r["bytes_compressed"], r["write_seconds_compressed"] = write_ckpt(sel, model, args.write_dir, True)
-                r["bytes_full"], r["write_seconds_full"] = write_ckpt(sel, model, args.write_dir, False)
+                ck_c = write_ckpt(sel, model, args.write_dir, True, opt=opt, fmt=args.ckpt_format)
+                ck_f = write_ckpt(sel, model, args.write_dir, False, opt=opt, fmt=args.ckpt_format)
+                r["bytes_compressed"], r["write_seconds_compressed"] = ck_c["bytes"], ck_c["write_seconds"]
+                r["bytes_full"], r["write_seconds_full"] = ck_f["bytes"], ck_f["write_seconds"]
+                r["ckpt_compressed"], r["ckpt_full"] = ck_c, ck_f
             if args.save_masks:
                 save_masks(sel, Path(args.save_masks) / f"{method.replace(':', '_')}_{rate:.4f}.npy")
             if args.resume_steps:
@@ -714,7 +1039,7 @@ def sweep(model, data, args, count_group, replica_group, tie, rec):
                             local(p).copy_(frozen[n])
             rec["results"].append(r)
             if dist.get_rank() == 0:
-                Path(args.out).write_text(json.dumps(rec, indent=1))
+                _write_json_atomic(args.out, rec)
     for s in sel.shards:
         s.keep.fill_(True)
     sel.restore()

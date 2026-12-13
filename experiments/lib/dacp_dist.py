@@ -119,15 +119,27 @@ class Comm:
     replica_group: Optional[object] = None  # ranks holding the same shard in other replicas (HSDP)
     calls: int = 0
     seconds: float = 0.0
+    scalar_bytes: int = 0
     replica_calls: int = 0
+    replica_seconds: float = 0.0
+    replica_bytes: int = 0
+
+    def _sync(self, device) -> None:
+        if isinstance(device, torch.device) and device.type == "cuda":
+            torch.cuda.synchronize(device)
 
     def replica_sum(self, ts: Sequence[torch.Tensor]) -> int:
         """Sum tensors over replicas in place (one flat all-reduce); returns the replica count."""
         if self.replica_group is None:
             return 1
         flat = torch.cat([x.flatten() for x in ts])
+        self._sync(flat.device)
+        t0 = time.perf_counter()
         dist.all_reduce(flat, group=self.replica_group)
+        self._sync(flat.device)
+        self.replica_seconds += time.perf_counter() - t0
         self.replica_calls += 1
+        self.replica_bytes += flat.numel() * flat.element_size()
         o = 0
         for x in ts:
             x.copy_(flat[o:o + x.numel()].view_as(x))
@@ -138,20 +150,41 @@ class Comm:
     def sum_int(self, x: int, device) -> int:
         if self.local_only or not dist.is_initialized():
             return int(x)
+        self._sync(device)
         t0 = time.perf_counter()
         t = torch.tensor([x], dtype=torch.int64, device=device)
         dist.all_reduce(t, group=self.count_group)
+        val = int(t.item())
         self.calls += 1
         self.seconds += time.perf_counter() - t0
-        return int(t.item())
+        self.scalar_bytes += 8
+        return val
+
+    def sum_float(self, x: float, device) -> float:
+        if self.local_only or not dist.is_initialized():
+            return float(x)
+        self._sync(device)
+        t0 = time.perf_counter()
+        t = torch.tensor([x], dtype=torch.float64, device=device)
+        dist.all_reduce(t, group=self.count_group)
+        val = float(t.item())
+        self.calls += 1
+        self.seconds += time.perf_counter() - t0
+        self.scalar_bytes += 8
+        return val
 
     def sum_vec(self, xs: Sequence[int], device) -> list[int]:
         if self.local_only or not dist.is_initialized():
             return [int(x) for x in xs]
+        self._sync(device)
+        t0 = time.perf_counter()
         t = torch.tensor(list(xs), dtype=torch.int64, device=device)
         dist.all_reduce(t, group=self.count_group)
+        vals = [int(x) for x in t.tolist()]
         self.calls += 1
-        return [int(x) for x in t.tolist()]
+        self.seconds += time.perf_counter() - t0
+        self.scalar_bytes += 8 * len(xs)
+        return vals
 
 
 @dataclass
@@ -259,35 +292,37 @@ class DACPSelector:
                 self.restore(perturb=eta * h_scale, along=plan)
             try:
                 for batch in batches:
-                    if midpoint_only:
+                    if midpoint_only or variant != "H":
                         self.model.zero_grad(set_to_none=True)
                         loss_fn(batch).backward()
-                        grads = self._local_grads()
                         with torch.no_grad():
-                            cs = [-g * s.d for g, s in zip(grads, self.shards)]
+                            for s in self.shards:
+                                g = s.param.grad
+                                if g is not None:
+                                    c = -local(g).detach().float() * s.d
+                                    s.u.add_(c)
+                                    s.v.add_(c * c)
+                                    del c
+                                    s.param.grad = None
                     else:
                         self.model.zero_grad(set_to_none=True)
                         loss_fn(batch).backward()
                         grads = self._local_grads()
+                        self.model.zero_grad(set_to_none=True)
+                        # finite-difference HVP along v = h_scale * d_S (or h_scale * d_E):
+                        # H v ~ (g(theta + eta v) - g) / eta
+                        self.restore(perturb=eta * h_scale, along=plan)
+                        loss_fn(batch).backward()
+                        self.restore()
                         with torch.no_grad():
-                            cs = [-g * s.d for g, s in zip(grads, self.shards)]
-                        if variant == "H":
-                            # finite-difference HVP along v = h_scale * d_S (or h_scale * d_E):
-                            # H v ~ (g(theta + eta v) - g) / eta
-                            self.restore(perturb=eta * h_scale, along=plan)
-                            self.model.zero_grad(set_to_none=True)
-                            loss_fn(batch).backward()
-                            grads2 = self._local_grads()
-                            self.restore()
-                            with torch.no_grad():
-                                for c, g, g2, s in zip(cs, grads, grads2, self.shards):
-                                    c.add_(0.5 * s.d * (g2 - g) / eta)
-                            del grads2
-                    with torch.no_grad():
-                        for c, s in zip(cs, self.shards):
-                            s.u.add_(c)
-                            s.v.add_(c * c)
-                    del grads, cs
+                            for g, s in zip(grads, self.shards):
+                                g2 = local(s.param.grad).detach().float() if s.param.grad is not None else torch.zeros_like(s.d)
+                                c = -g * s.d + 0.5 * s.d * (g2 - g) / eta
+                                s.u.add_(c)
+                                s.v.add_(c * c)
+                                del c, g2
+                                s.param.grad = None
+                        del grads
                     n += 1
             finally:
                 if midpoint_only:
@@ -315,7 +350,8 @@ class DACPSelector:
     @torch.no_grad()
     def select(self, scores: list[torch.Tensor], target_deleted: int, stats: RoundStats,
                mean_attr: Optional[list[torch.Tensor]] = None,
-               restrict: Optional[list[torch.Tensor]] = None) -> None:
+               restrict: Optional[list[torch.Tensor]] = None,
+               u_scale: Optional[float] = None) -> None:
         """Delete survivors in ascending score order until target_deleted entries are deleted overall."""
         calls0 = self.comm.calls
         already = self.deleted()
@@ -376,6 +412,8 @@ class DACPSelector:
                 drop[sel[:, 0], sel[:, 1]] = True
             if mean_attr is not None:
                 predicted += float(mean_attr[s.order][drop].sum())
+            elif u_scale is not None and s.u is not None:
+                predicted += float(s.u[drop].sum()) * u_scale
             s.keep &= ~drop
         stats.predicted_change = self.comm_sum_float(predicted)
         got = self.deleted()
@@ -383,11 +421,7 @@ class DACPSelector:
         stats.collectives += self.comm.calls - calls0
 
     def comm_sum_float(self, x: float) -> float:
-        if self.comm.local_only or not dist.is_initialized():
-            return x
-        t = torch.tensor([x], dtype=torch.float64, device=self.device)
-        dist.all_reduce(t, group=self.comm.count_group)
-        return float(t.item())
+        return self.comm.sum_float(x, self.device)
 
     # ---------------------------------------------------------------- official ExCP rule
     @torch.no_grad()
@@ -471,74 +505,97 @@ class DACPSelector:
                 scores.append(torch.where(a == 0, torch.zeros_like(a), torch.full_like(a, float("inf"))))
         return scores, info
 
+    def clear_buffers(self) -> None:
+        """Release temporary per-round accumulation buffers (u, v) to avoid holding ~2x FP32 weights."""
+        for s in self.shards:
+            s.u = None
+            s.v = None
+
     # ---------------------------------------------------------------- driver
     def run(self, loss_fn, batches_per_round: Sequence[Sequence[object]], rate: float, kappa: float,
             variant: str = "G", eta: float = 0.1, sync: Callable[[], None] = lambda: None,
-            rho: float = 0.0, h_dir: str = "survivors") -> list[RoundStats]:
+            rho: float = 0.0, h_dir: str = "survivors",
+            schedule: Optional[Sequence[float]] = None,
+            on_round: Optional[Callable[[float, RoundStats], None]] = None) -> list[RoundStats]:
         """h_dir 'plan': before each DACP-H round, a first-order pass over the round's batches picks
         the round's tentative deletions E, and the HVP runs along d_E instead of all survivors, so
-        that the shares of E sum to its second-order damage (one more gradient per batch)."""
+        that the shares of E sum to its second-order damage (one more gradient per batch).
+
+        When ``schedule`` is given (monotone target deletion rates, one per round), round k targets
+        ``schedule[k-1]`` instead of the default geometric schedule, and ``on_round(rate_k, stats)``
+        is invoked after restoring at the end of each round."""
         K = len(batches_per_round)
+        if schedule is not None:
+            assert len(schedule) == K, (len(schedule), K)
         out = []
-        for k in range(1, K + 1):
-            st = RoundStats(round=k, target_deleted=int(math.floor((1 - (1 - rate) ** (k / K)) * self.n_total)))
-            if k == K:
-                st.target_deleted = int(math.floor(rate * self.n_total))
-            t0 = time.perf_counter()
-            self.restore()
-            sync()
-            st.restore_seconds = time.perf_counter() - t0
-            t0 = time.perf_counter()
-            plan = None
-            restrict = None
-            h_scale = 1.0
-            if variant == "H" and h_dir == "mf":
-                already = self.deleted()
-                survivors = self.n_total - already
-                h_scale = (st.target_deleted - already) / max(survivors, 1)
-            elif variant == "H" and (h_dir == "plan" or h_dir.startswith("pool")):
-                n0 = self.score_round(loss_fn, batches_per_round[k - 1], "G")
-                sc0 = self.scores(n0, kappa)
-                keep0 = [s.keep.clone() for s in self.shards]
-                if h_dir == "plan":
-                    cand_target = st.target_deleted
-                else:
-                    tag = h_dir[4:]
-                    mf_pool = tag.endswith("m")
-                    beta = float(tag.rstrip("m") or "2")
+        try:
+            for k in range(1, K + 1):
+                r_k = schedule[k - 1] if schedule is not None else (rate if k == K else 1.0 - (1.0 - rate) ** (k / K))
+                st = RoundStats(round=k, target_deleted=int(math.floor(r_k * self.n_total)))
+                t0 = time.perf_counter()
+                self.restore()
+                sync()
+                st.restore_seconds = time.perf_counter() - t0
+                t0 = time.perf_counter()
+                plan = None
+                restrict = None
+                h_scale = 1.0
+                if variant == "H" and h_dir == "mf":
                     already = self.deleted()
-                    m_k = st.target_deleted - already
-                    cand_target = min(self.n_total, already + int(math.ceil(beta * m_k)))
-                    if mf_pool:
-                        h_scale = m_k / max(cand_target - already, 1)
-                tentative = RoundStats(round=k, target_deleted=cand_target)
-                self.select(sc0, cand_target, tentative)
-                plan = [k0 & ~s.keep for k0, s in zip(keep0, self.shards)]
-                if h_dir.startswith("pool"):
-                    restrict = plan
-                for k0, s in zip(keep0, self.shards):
-                    s.keep.copy_(k0)
-                st.collectives += tentative.collectives
-                del sc0, keep0
-            nb = self.score_round(loss_fn, batches_per_round[k - 1], variant, eta, plan, h_scale=h_scale)
-            del plan
-            sync()
-            st.scoring_seconds = time.perf_counter() - t0
-            t0 = time.perf_counter()
-            sc = self.scores(nb, kappa)
-            if rho > 0:
-                # magnitude term of DACP-G_rho: rho * gamma * d^2, gamma = sum of scores / sum of d^2 over survivors
-                num = self.comm_sum_float(sum(float(x[s.keep].double().sum()) for x, s in zip(sc, self.shards)))
-                den = self.comm_sum_float(sum(float(s.d[s.keep].double().square().sum()) for s in self.shards))
-                gamma = num / den if den > 0 else 0.0
-                sc = [x + (rho * gamma) * s.d * s.d for x, s in zip(sc, self.shards)]
-            mean_attr = [s.u / nb for s in self.shards]
-            self.select(sc, st.target_deleted, st, mean_attr, restrict=restrict)
-            sync()
-            st.selection_seconds = time.perf_counter() - t0
-            del sc, mean_attr, restrict
-            out.append(st)
-        self.restore()
+                    survivors = self.n_total - already
+                    h_scale = (st.target_deleted - already) / max(survivors, 1)
+                elif variant == "H" and (h_dir == "plan" or h_dir.startswith("pool")):
+                    n0 = self.score_round(loss_fn, batches_per_round[k - 1], "G")
+                    sc0 = self.scores(n0, kappa)
+                    self.clear_buffers()
+                    keep0 = [s.keep.clone() for s in self.shards]
+                    if h_dir == "plan":
+                        cand_target = st.target_deleted
+                    else:
+                        tag = h_dir[4:]
+                        mf_pool = tag.endswith("m")
+                        beta = float(tag.rstrip("m") or "2")
+                        already = self.deleted()
+                        m_k = st.target_deleted - already
+                        cand_target = min(self.n_total, already + int(math.ceil(beta * m_k)))
+                        if mf_pool:
+                            h_scale = m_k / max(cand_target - already, 1)
+                    tentative = RoundStats(round=k, target_deleted=cand_target)
+                    self.select(sc0, cand_target, tentative)
+                    plan = [k0 & ~s.keep for k0, s in zip(keep0, self.shards)]
+                    if h_dir.startswith("pool"):
+                        restrict = plan
+                    for k0, s in zip(keep0, self.shards):
+                        s.keep.copy_(k0)
+                    st.collectives += tentative.collectives
+                    del sc0, keep0
+                nb = self.score_round(loss_fn, batches_per_round[k - 1], variant, eta, plan, h_scale=h_scale)
+                del plan
+                sync()
+                st.scoring_seconds = time.perf_counter() - t0
+                t0 = time.perf_counter()
+                sc = self.scores(nb, kappa)
+                for s in self.shards:
+                    s.v = None  # free v before select() allocates bits/tied_keys
+                if rho > 0:
+                    # magnitude term of DACP-G_rho: rho * gamma * d^2, gamma = sum of scores / sum of d^2 over survivors
+                    num = self.comm_sum_float(sum(float(x[s.keep].double().sum()) for x, s in zip(sc, self.shards)))
+                    den = self.comm_sum_float(sum(float(s.d[s.keep].double().square().sum()) for s in self.shards))
+                    gamma = num / den if den > 0 else 0.0
+                    sc = [x + (rho * gamma) * s.d * s.d for x, s in zip(sc, self.shards)]
+                self.select(sc, st.target_deleted, st, u_scale=1.0 / nb, restrict=restrict)
+                for s in self.shards:
+                    s.u = None  # free u before next round or downstream methods
+                sync()
+                st.selection_seconds = time.perf_counter() - t0
+                del sc, restrict
+                out.append(st)
+                if on_round is not None:
+                    self.restore()
+                    on_round(r_k, st)
+            self.restore()
+        finally:
+            self.clear_buffers()
         return out
 
     def state_bytes(self) -> int:

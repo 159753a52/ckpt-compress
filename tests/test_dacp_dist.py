@@ -151,6 +151,13 @@ def worker(rank, world, init_file, variant, out, replicas=1):
     sel = DACPSelector(model, ref, comm)
     batches = [[x[rank * MB:(rank + 1) * MB] for x in rnd] for rnd in global_batches(world)]
     apply(sel, model, batches, variant)
+    # Verify per-round accumulation buffers were freed (prevents 32B zombie VRAM leak)
+    if variant not in ("layer@0.9", "excp@0.5", "excp@0.95"):
+        assert all(s.u is None and s.v is None for s in sel.shards), "u/v buffers leaked after run()"
+        assert sel.comm.scalar_bytes > 0
+        if replicas > 1:
+            want_rc = 4 * K if variant in ("H-plan", "H-pool2", "H-pool2m") else 2 * K
+            assert sel.comm.replica_calls == want_rc and sel.comm.replica_bytes > 0
     fp = sel.fingerprint()
     if rank == 0:
         out.put((fp, sel.comm.calls))
@@ -240,8 +247,23 @@ def test_excp_official():
     check("excp@0.95")  # beyond it: uncapped per-tensor rule
 
 
+def test_frontier_schedule_and_buffer_release():
+    """Single-pass frontier schedule matches requested rates and frees u/v buffers cleanly."""
+    model, ref = build()
+    sched = [0.4, 0.7, 0.85, 0.95]
+    batches = global_batches(1)
+    sel = DACPSelector(model, ref, Comm(local_only=True))
+    seen = []
+    sel.run(loss_fn(model), batches, sched[-1], KAPPA, "G", schedule=sched,
+            on_round=lambda r, st: seen.append((r, sel.deleted(), st.target_deleted)))
+    assert [r for r, _, _ in seen] == sched
+    assert all(d == tgt for _, d, tgt in seen)
+    assert all(s.u is None and s.v is None for s in sel.shards)
+
+
 if __name__ == "__main__":
     test_no_dropout_and_midpoint()
+    test_frontier_schedule_and_buffer_release()
     for v in sys.argv[1:] or ["G", "H", "H-plan", "H-mf", "H-pool2", "H-pool2m", "G-rho", "layer@0.9", "excp@0.5", "excp@0.95"]:
         check(v)
     print("PASS")
