@@ -169,11 +169,17 @@ class DACPSelector:
 
     # ---------------------------------------------------------------- weights
     @torch.no_grad()
-    def restore(self, perturb: float = 0.0) -> None:
-        """Set the model to b + keep*d (+ perturb * keep*d for the finite-difference HVP)."""
-        for s in self.shards:
+    def restore(self, perturb: float = 0.0, along: Optional[list[torch.Tensor]] = None) -> None:
+        """Set the model to b + keep*d (+ perturb * keep*d, or perturb * along*d, for the
+        finite-difference HVP)."""
+        for i, s in enumerate(self.shards):
             kd = s.d * s.keep
-            w = s.b.float() + kd if perturb == 0.0 else s.b.float() + (1.0 + perturb) * kd
+            if perturb == 0.0:
+                w = s.b.float() + kd
+            elif along is None:
+                w = s.b.float() + (1.0 + perturb) * kd
+            else:
+                w = s.b.float() + kd + perturb * (s.d * along[i])
             local(s.param).copy_(w.to(local(s.param).dtype))
 
     @torch.no_grad()
@@ -206,8 +212,10 @@ class DACPSelector:
         return out
 
     def score_round(self, loss_fn: Callable[[object], torch.Tensor], batches: Iterable[object],
-                    variant: str = "G", eta: float = 0.1) -> int:
-        """Accumulate u, v over the batches at the current (partially restored) model."""
+                    variant: str = "G", eta: float = 0.1,
+                    plan: Optional[list[torch.Tensor]] = None) -> int:
+        """Accumulate u, v over the batches at the current (partially restored) model. For H, the
+        HVP runs along the surviving residual, or along plan*d if a tentative deletion set is given."""
         for s in self.shards:
             s.u = torch.zeros_like(s.d)
             s.v = torch.zeros_like(s.d)
@@ -219,8 +227,9 @@ class DACPSelector:
             with torch.no_grad():
                 cs = [-g * s.d for g, s in zip(grads, self.shards)]
             if variant == "H":
-                # forward-difference HVP along the surviving residual: H d_S ~ (g(theta + eta d_S) - g) / eta
-                self.restore(perturb=eta)
+                # finite-difference HVP along the surviving residual d_S (or the planned deletions
+                # d_E): H d_S ~ (g(theta + eta d_S) - g) / eta
+                self.restore(perturb=eta, along=plan)
                 self.model.zero_grad(set_to_none=True)
                 loss_fn(batch).backward()
                 grads2 = self._local_grads()
@@ -415,7 +424,10 @@ class DACPSelector:
     # ---------------------------------------------------------------- driver
     def run(self, loss_fn, batches_per_round: Sequence[Sequence[object]], rate: float, kappa: float,
             variant: str = "G", eta: float = 0.1, sync: Callable[[], None] = lambda: None,
-            rho: float = 0.0) -> list[RoundStats]:
+            rho: float = 0.0, h_dir: str = "survivors") -> list[RoundStats]:
+        """h_dir 'plan': before each DACP-H round, a first-order pass over the round's batches picks
+        the round's tentative deletions E, and the HVP runs along d_E instead of all survivors, so
+        that the shares of E sum to its second-order damage (one more gradient per batch)."""
         K = len(batches_per_round)
         out = []
         for k in range(1, K + 1):
@@ -427,7 +439,20 @@ class DACPSelector:
             sync()
             st.restore_seconds = time.perf_counter() - t0
             t0 = time.perf_counter()
-            nb = self.score_round(loss_fn, batches_per_round[k - 1], variant, eta)
+            plan = None
+            if variant == "H" and h_dir == "plan":
+                n0 = self.score_round(loss_fn, batches_per_round[k - 1], "G")
+                sc0 = self.scores(n0, kappa)
+                keep0 = [s.keep.clone() for s in self.shards]
+                tentative = RoundStats(round=k, target_deleted=st.target_deleted)
+                self.select(sc0, st.target_deleted, tentative)
+                plan = [k0 & ~s.keep for k0, s in zip(keep0, self.shards)]
+                for k0, s in zip(keep0, self.shards):
+                    s.keep.copy_(k0)
+                st.collectives += tentative.collectives
+                del sc0, keep0
+            nb = self.score_round(loss_fn, batches_per_round[k - 1], variant, eta, plan)
+            del plan
             sync()
             st.scoring_seconds = time.perf_counter() - t0
             t0 = time.perf_counter()

@@ -104,6 +104,8 @@ def apply(sel, model, batches, variant):
         return {"uncapped": info["uncapped"], "medians": sel.medians([s.d.abs() for s in sel.shards])}
     if variant == "G-rho":
         sel.run(loss_fn(model), batches, RATE, KAPPA, "G", rho=2.0)
+    elif variant == "H-plan":
+        sel.run(loss_fn(model), batches, RATE, KAPPA, "H", h_dir="plan")
     else:
         sel.run(loss_fn(model), batches, RATE, KAPPA, variant)
     return {}
@@ -184,6 +186,10 @@ def test_dacp_g_rho():
     check("G-rho")
 
 
+def test_dacp_h_plan():
+    check("H-plan")
+
+
 def test_excp_layer():
     check("layer@0.9")
 
@@ -194,6 +200,6 @@ def test_excp_official():
 
 
 if __name__ == "__main__":
-    for v in sys.argv[1:] or ["G", "H", "G-rho", "layer@0.9", "excp@0.5", "excp@0.95"]:
+    for v in sys.argv[1:] or ["G", "H", "H-plan", "G-rho", "layer@0.9", "excp@0.5", "excp@0.95"]:
         check(v)
     print("PASS")

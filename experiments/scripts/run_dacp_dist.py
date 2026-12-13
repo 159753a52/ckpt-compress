@@ -348,12 +348,16 @@ def grad_mean(sel, model, data, nb, offset=0, lf=None):
 
 
 def parse_method(spec, args):
-    """'name[:KxB[s]][:k<kappa>][:r<rho>]'; suffix 's' rescores the same B batches in every round,
-    k and r override --kappa and --rho for this method."""
+    """'name[:KxB[s]][:k<kappa>][:r<rho>][:plan]'; suffix 's' rescores the same B batches in every
+    round, k and r override --kappa and --rho for this method, and 'plan' runs DACP-H's HVP along
+    the round's tentative deletions instead of all survivors."""
     name, *opts = spec.split(":")
-    cfg = {"K": args.rounds, "B": args.batches, "shared": args.shared_batches, "kappa": args.kappa, "rho": args.rho}
+    cfg = {"K": args.rounds, "B": args.batches, "shared": args.shared_batches, "kappa": args.kappa, "rho": args.rho,
+           "plan": False}
     for o in opts:
-        if o[0] == "k":
+        if o == "plan":
+            cfg["plan"] = True
+        elif o[0] == "k":
             cfg["kappa"] = float(o[1:])
         elif o[0] == "r":
             cfg["rho"] = float(o[1:])
@@ -399,8 +403,11 @@ def run_method(sel, model, data, method, rate, args, offset=0, vbar=None):
                                args.micro_batch) for j in range(B)] for k in range(K)]
         with scoring_kernels():
             rounds = sel.run(scoring_loss(model, method), batches, rate, cfg["kappa"], "H" if method == "dacp-h" else "G",
-                             args.eta, sync, rho=cfg["rho"] if method == "dacp-g-rho" else 0.0)
+                             args.eta, sync, rho=cfg["rho"] if method == "dacp-g-rho" else 0.0,
+                             h_dir="plan" if cfg["plan"] else "survivors")
         extra = {"K": K, "B": B, "shared": shared, "kappa": cfg["kappa"]}
+        if method == "dacp-h":
+            extra.update(eta=args.eta, hvp_direction="plan" if cfg["plan"] else "survivors")
         if method == "dacp-g-rho":
             extra["rho"] = cfg["rho"]
     else:
