@@ -211,13 +211,14 @@ def test_no_dropout_and_midpoint():
     from experiments.lib.dacp_dist import no_dropout
     m = Tiny().double()
     m.drop = nn.Dropout(0.5)
-    m.gradient_checkpointing = True
+    m.layers[0].gradient_checkpointing = True
     m.train()
     with no_dropout(m):
-        assert m.training is True
+        assert m.training is False
+        assert m.layers[0].training is True
         assert m.drop.training is False and m.drop.p == 0.0
-        assert m.layers[0].training is False
-    assert m.training is True and m.drop.training is True and m.drop.p == 0.5 and m.layers[0].training is True
+        assert m.layers[1].training is False
+    assert m.training is True and m.drop.training is True and m.drop.p == 0.5 and m.layers[1].training is True
     # Verify eta=-0.5 midpoint matches explicit two-pass formula in double precision
     model, ref = build()
     batches = global_batches(1)[0]

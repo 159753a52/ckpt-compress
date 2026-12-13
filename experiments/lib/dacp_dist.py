@@ -65,23 +65,30 @@ def default_eligible(name: str, p: torch.Tensor) -> bool:
 @contextmanager
 def no_dropout(model: torch.nn.Module):
     """Disable dropout during scoring without clearing train() on gradient-checkpointing
-    parents, so HuggingFace --act-ckpt stays active."""
-    turned_eval = []
+    submodules, so HuggingFace --act-ckpt stays active."""
+    saved_train = []
     saved_p = []
+    saved_ad = []
     for m in model.modules():
         if isinstance(m, torch.nn.Dropout) and m.p != 0.0:
             saved_p.append((m, m.p))
             m.p = 0.0
+        if isinstance(getattr(m, "attention_dropout", None), (int, float)) and m.attention_dropout != 0.0:
+            saved_ad.append((m, m.attention_dropout))
+            m.attention_dropout = 0.0
         if m.training and not getattr(m, "gradient_checkpointing", False):
-            m.eval()
-            turned_eval.append(m)
+            # Non-recursive: m.eval() would clear training on gradient_checkpointing children.
+            saved_train.append(m)
+            m.training = False
     try:
         yield
     finally:
         for m, p in saved_p:
             m.p = p
-        for m in turned_eval:
-            m.train()
+        for m, ad in saved_ad:
+            m.attention_dropout = ad
+        for m in saved_train:
+            m.training = True
 
 
 @dataclass
