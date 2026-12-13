@@ -371,9 +371,11 @@ def parse_method(spec, args):
 
 
 @torch.no_grad()
-def adam_vbar(model, opt, sel=None):
+def adam_vbar(model, opt, count_group=None):
     """Mean Adam second moment of every eligible parameter (the per-tensor statistic of ExCP)."""
     from experiments.lib.dacp_dist import default_eligible
+    if count_group is not None and hasattr(count_group, "comm"):
+        count_group = count_group.comm.count_group
     names, sums, nums = [], [], []
     for n, p in model.named_parameters():
         if not default_eligible(n, p):
@@ -383,7 +385,7 @@ def adam_vbar(model, opt, sel=None):
         sums.append(float(local(v).double().sum()) if v is not None else 0.0)
         nums.append(p.numel())
     t = torch.tensor(sums, dtype=torch.float64, device="cuda")
-    dist.all_reduce(t, group=sel.comm.count_group if sel is not None else None)
+    dist.all_reduce(t, group=count_group)
     return {n: float(x) / k for n, x, k in zip(names, t.tolist(), nums)}
 
 
@@ -443,13 +445,16 @@ def run_method(sel, model, data, method, rate, args, offset=0, vbar=None):
             "rounds": [r.__dict__ for r in rounds]}
 
 
-def save_theta(model, out):
+def save_theta(model, out, config_src=None):
     from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
     from safetensors.torch import save_file
+    import shutil
     sd = get_model_state_dict(model, options=StateDictOptions(full_state_dict=True, cpu_offload=True))
     if dist.get_rank() == 0:
         Path(out).mkdir(parents=True, exist_ok=True)
         save_file({k: v.contiguous() for k, v in sd.items()}, str(Path(out) / "model.safetensors"))
+        if config_src and (Path(config_src) / "config.json").exists():
+            shutil.copy2(Path(config_src) / "config.json", Path(out) / "config.json")
     dist.barrier()
 
 
@@ -472,31 +477,38 @@ def save_masks(sel, out):
 @torch.no_grad()
 def write_ckpt(sel, model, out_dir, compressed):
     """Write this rank's checkpoint shard (full weights, or kept residual entries + bitmask
-    for eligible weights and full values for the rest); returns (bytes over ranks, max seconds)."""
-    own = {id(s.param) for s in sel.shards}
+    for eligible weights and full values for the rest); under HSDP only replica 0 writes so
+    exactly one model copy is stored. Returns (total bytes of one model copy, max write seconds)."""
+    is_writer = sel.comm.replica_group is None or dist.get_rank(sel.comm.replica_group) == 0
     obj = {}
-    for s in sel.shards:
-        if compressed:
-            keep = s.keep.flatten()
-            obj[s.name] = {"mask": torch.from_numpy(np.packbits(keep.cpu().numpy())),
-                           "values": s.d.flatten()[keep].cpu()}
-        else:
-            obj[s.name] = local(s.param).detach().cpu()
-    for name, p in model.named_parameters():
-        if id(p) not in own:
-            obj[name] = local(p).detach().cpu()
     path = Path(out_dir) / ("compressed" if compressed else "full") / f"rank{dist.get_rank():05d}.pt"
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if is_writer:
+        own = {id(s.param) for s in sel.shards}
+        for s in sel.shards:
+            if compressed:
+                keep = s.keep.flatten()
+                obj[s.name] = {"mask": torch.from_numpy(np.packbits(keep.cpu().numpy())),
+                               "values": s.d.flatten()[keep].cpu()}
+            else:
+                obj[s.name] = local(s.param).detach().cpu()
+        for name, p in model.named_parameters():
+            if id(p) not in own:
+                obj[name] = local(p).detach().cpu()
+        path.parent.mkdir(parents=True, exist_ok=True)
     dist.barrier()
-    t0 = time.perf_counter()
-    with open(path, "wb") as f:
-        torch.save(obj, f)
-        f.flush()
-        os.fsync(f.fileno())
-    sec = time.perf_counter() - t0
-    size = torch.tensor([path.stat().st_size], dtype=torch.int64, device="cuda")
+    sec = 0.0
+    nbytes = 0
+    if is_writer:
+        t0 = time.perf_counter()
+        with open(path, "wb") as f:
+            torch.save(obj, f)
+            f.flush()
+            os.fsync(f.fileno())
+        sec = time.perf_counter() - t0
+        nbytes = path.stat().st_size
+        path.unlink()
+    size = torch.tensor([nbytes], dtype=torch.int64, device="cuda")
     dist.all_reduce(size)
-    path.unlink()
     return int(size.item()), max_over_ranks(sec)
 
 
@@ -655,13 +667,13 @@ def sweep(model, data, args, count_group, replica_group, tie, rec):
     if args.train_steps:
         opt, rec["train"] = train(model, data, args.train_steps, args)
     if args.save_theta:
-        save_theta(model, args.save_theta)
+        save_theta(model, args.save_theta, args.model)
     rec["loss_theta"] = heldout(model, data, args)
     if args.calib_batches:
         rec["calib_loss_theta"] = calib_loss(model, data, args)
     vbar = None
     if opt is not None:
-        vbar = adam_vbar(model, opt)
+        vbar = adam_vbar(model, opt, count_group=count_group)
         if args.save_theta and dist.get_rank() == 0:
             (Path(args.save_theta) / "vbar.json").write_text(json.dumps(vbar))
     elif args.checkpoint and (Path(args.checkpoint) / "vbar.json").exists():
@@ -691,7 +703,7 @@ def sweep(model, data, args, count_group, replica_group, tie, rec):
                 r["bytes_compressed"], r["write_seconds_compressed"] = write_ckpt(sel, model, args.write_dir, True)
                 r["bytes_full"], r["write_seconds_full"] = write_ckpt(sel, model, args.write_dir, False)
             if args.save_masks:
-                save_masks(sel, Path(args.save_masks) / f"{method}_{rate:.4f}.npy")
+                save_masks(sel, Path(args.save_masks) / f"{method.replace(':', '_')}_{rate:.4f}.npy")
             if args.resume_steps:
                 _, r["resume"] = train(model, data, args.resume_steps, args, start=args.train_steps,
                                        tag=f"resume-{method}")
